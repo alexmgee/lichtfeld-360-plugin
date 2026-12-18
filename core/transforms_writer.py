@@ -3,8 +3,9 @@
 """Write transforms.json for LichtFeld Studio with COLMAP-derived poses.
 
 Handles coordinate conversion from COLMAP (OpenCV, world-to-camera) to
-LichtFeld's transforms.json format (OpenGL, camera-to-world with 180 deg Y
-pre-compensation).
+LichtFeld's transforms.json format (OpenGL camera-to-world with Y/Z world
+axis flip matching ``transforms.cpp``'s ``worldAxesFlip`` and
+``convert_transforms_point_cloud_to_colmap_world``).
 
 Two writers live here:
   - write_transforms_json: shared-intrinsics writer for callers that need
@@ -29,7 +30,6 @@ logger = logging.getLogger(__name__)
 # Coordinate conversion kept self-contained here (no cross-module import)
 # so fisheye output has no dependency on the ERP output path.
 _M = np.diag([1.0, -1.0, -1.0, 1.0])         # OpenCV → OpenGL world flip
-_Ry180 = np.diag([-1.0, 1.0, -1.0, 1.0])     # cancels LFS loader 180° Y
 _APPLIED_TRANSFORM = [
     [1.0, 0.0, 0.0, 0.0],
     [0.0, -1.0, 0.0, 0.0],
@@ -40,14 +40,19 @@ _APPLIED_TRANSFORM = [
 def _c2w_opencv_to_lfs(c2w: np.ndarray) -> np.ndarray:
     """Convert an OpenCV c2w 4x4 to LFS transforms.json convention.
 
+    LichtFeld Studio's ``transforms.cpp`` (since PR #1608) loads
+    ``transform_matrix`` by flipping camera Y/Z columns, inverting to w2c,
+    and right-multiplying ``worldAxesFlip = diag(1, -1, -1, 1)``, while
+    applying the same ``diag(1, -1, -1)`` flip to ``ply_file_path`` points.
+    No 180° Y pre-compensation is needed (applying one rotates cameras 180°
+    around Y relative to the point cloud — issue #13).
+
     Steps:
       1. Left-multiply by diag(1,-1,-1,1) — world OpenCV → OpenGL
       2. Negate columns 1,2 — camera local axes OpenCV → OpenGL
-      3. Left-multiply Ry(180°) — pre-compensate LFS loader Y rotation
     """
     t = _M @ c2w
     t[:3, 1:3] *= -1
-    t = _Ry180 @ t
     return t
 
 
@@ -58,21 +63,21 @@ def colmap_pose_to_c2w_opengl(R_w2c: np.ndarray, t_w2c: np.ndarray) -> np.ndarra
     in OpenCV convention (Y down, Z forward).
 
     LichtFeld's transforms.json expects camera-to-world matrices in OpenGL
-    convention (Y up, Z back), with a 180 deg Y pre-compensation to cancel
-    the rotation that the loader applies internally.
+    convention (Y up, Z back) in the same Y/Z-flipped OpenGL world frame
+    as ``pointcloud.ply``.
 
     Conversion steps:
         1. Invert w2c to c2w: R_c2w = R^T, t_c2w = -R^T @ t
         2. Build 4x4 matrix
-        3. OpenCV -> OpenGL: flip Y and Z columns (c2w[:3, 1:3] *= -1)
-        4. Pre-compensate for loader's 180 deg Y rotation: left-multiply by diag(-1, 1, -1, 1)
+        3. Left-multiply by diag(1, -1, -1, 1) (OpenCV world -> OpenGL world)
+        4. Flip Y and Z columns (OpenCV camera axes -> OpenGL camera axes)
 
     Args:
         R_w2c: 3x3 rotation matrix (world-to-camera).
         t_w2c: 3-element translation vector (world-to-camera).
 
     Returns:
-        4x4 camera-to-world matrix in OpenGL convention with Y pre-compensation.
+        4x4 camera-to-world matrix in OpenGL convention matching LFS's loader.
     """
     # Step 1: Invert w2c to c2w
     R_c2w = R_w2c.T
@@ -83,14 +88,8 @@ def colmap_pose_to_c2w_opengl(R_w2c: np.ndarray, t_w2c: np.ndarray) -> np.ndarra
     c2w[:3, :3] = R_c2w
     c2w[:3, 3] = t_c2w
 
-    # Step 3: OpenCV -> OpenGL: flip Y and Z columns
-    c2w[:3, 1:3] *= -1
-
-    # Step 4: 180 deg Y pre-compensation (cancels loader's internal rotation)
-    y180 = np.diag([-1.0, 1.0, -1.0, 1.0])
-    c2w = y180 @ c2w
-
-    return c2w
+    # Steps 3 & 4: OpenCV world + camera axes -> OpenGL
+    return _c2w_opencv_to_lfs(c2w)
 
 
 def _fisheye_rotation_matrix(yaw_deg: float, pitch_deg: float) -> np.ndarray:
@@ -312,7 +311,7 @@ def write_fisheye_transforms(
     cameras: one for `images/front/` and one for `images/back/`). For each
     registered image, extracts:
 
-        - camera-to-world pose (converted to LFS OpenGL + Y pre-comp)
+        - camera-to-world pose (converted to LFS OpenGL convention)
         - per-frame OPENCV_FISHEYE intrinsics (fx, fy, cx, cy, k1-k4)
         - relative `images/<lens>/<frame>.jpg` path
 
@@ -953,15 +952,16 @@ def write_native_propagated_transforms(
     for _img_id, image, lens, frame_name in sorted(
         registered_images, key=lambda item: (item[2], item[3])
     ):
+        from .win_paths import imread_unicode, imwrite_unicode
         source_path = images_root / lens / frame_name
-        source = cv2.imread(str(source_path), cv2.IMREAD_COLOR)
+        source = imread_unicode(source_path, cv2.IMREAD_COLOR, cv2_mod=cv2)
         if source is None:
             raise RuntimeError(f"Could not read native image: {source_path}")
 
         native_mask = None
         if masks_root_path is not None:
             mask_path = masks_root_path / lens / Path(frame_name).with_suffix(".png")
-            native_mask = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
+            native_mask = imread_unicode(mask_path, cv2.IMREAD_GRAYSCALE, cv2_mod=cv2)
             if native_mask is None:
                 missing_masks += 1
 
@@ -982,10 +982,11 @@ def write_native_propagated_transforms(
 
             flat_name = f"{view.name}_{frame_name}"
             crop_path = output_images_dir / flat_name
-            if not cv2.imwrite(
-                str(crop_path),
+            if not imwrite_unicode(
+                crop_path,
                 crop,
                 [cv2.IMWRITE_JPEG_QUALITY, int(view_config.quality)],
+                cv2_mod=cv2,
             ):
                 raise RuntimeError(f"Could not write crop: {crop_path}")
 
@@ -1017,7 +1018,7 @@ def write_native_propagated_transforms(
             if mask_crop is not None:
                 mask_name = Path(flat_name).with_suffix(".png").name
                 mask_out = output_masks_dir / mask_name
-                if not cv2.imwrite(str(mask_out), mask_crop):
+                if not imwrite_unicode(mask_out, mask_crop, cv2_mod=cv2):
                     raise RuntimeError(f"Could not write mask crop: {mask_out}")
                 entry["mask_path"] = f"{mask_path_prefix}/{mask_name}"
                 rendered_masks += 1

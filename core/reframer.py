@@ -23,6 +23,7 @@ import cv2
 import numpy as np
 
 from .presets import Ring, ViewConfig, VIEW_PRESETS
+from .win_paths import imread_unicode, imwrite_unicode
 
 logger = logging.getLogger(__name__)
 
@@ -370,7 +371,7 @@ class Reframer:
         for i, img in enumerate(images):
             # Build remap tables on first image (or if ERP size changes)
             if remap_cache is None or remap_cache_key is None:
-                probe = cv2.imread(str(img))
+                probe = imread_unicode(img, cv2_mod=cv2)
                 if probe is not None:
                     erp_h, erp_w = probe.shape[:2]
                     views = self.config.get_all_views()
@@ -477,14 +478,14 @@ def _process_single_image(
         timer: Optional substage timer for instrumentation.
     """
     with timer.time("imread") if timer else contextmanager(lambda: (yield))():
-        equirect = cv2.imread(image_path)
+        equirect = imread_unicode(image_path, cv2_mod=cv2)
     if equirect is None:
         return [], f"Failed to load {image_path}"
 
     mask: Optional[np.ndarray] = None
     if mask_path:
         with timer.time("imread_mask") if timer else contextmanager(lambda: (yield))():
-            mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+            mask = imread_unicode(mask_path, cv2.IMREAD_GRAYSCALE, cv2_mod=cv2)
         if mask is None:
             return [], f"Failed to load mask {mask_path}"
         if mask.shape[:2] != equirect.shape[:2]:
@@ -522,8 +523,8 @@ def _process_single_image(
         out_path = view_dir / out_name
 
         with timer.time("imwrite_img") if timer else contextmanager(lambda: (yield))():
-            cv2.imwrite(
-                str(out_path), persp, [cv2.IMWRITE_JPEG_QUALITY, config.jpeg_quality]
+            imwrite_unicode(
+                out_path, persp, [cv2.IMWRITE_JPEG_QUALITY, config.jpeg_quality], cv2_mod=cv2
             )
         output_files.append(f"{view_name}/{out_name}")
 
@@ -552,6 +553,6 @@ def _process_single_image(
             mask_dir.mkdir(parents=True, exist_ok=True)
             mask_out = f"{stem}.png"
             with timer.time("imwrite_mask") if timer else contextmanager(lambda: (yield))():
-                cv2.imwrite(str(mask_dir / mask_out), mask_persp)
+                imwrite_unicode(mask_dir / mask_out, mask_persp, cv2_mod=cv2)
 
     return output_files, None

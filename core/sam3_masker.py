@@ -34,6 +34,7 @@ except ImportError:
 
 from .cubemap_projection import CubemapProjection
 from .mask_diagnostics import build_mask_diagnostics_summary
+from .win_paths import imread_unicode, imwrite_unicode
 
 logger = logging.getLogger(__name__)
 
@@ -191,7 +192,7 @@ class Sam3CubemapMasker:
 
             if diag:
                 t0 = time.perf_counter()
-            erp = cv2.imread(str(frame_file))
+            erp = imread_unicode(frame_file, cv2_mod=cv2)
             if diag:
                 timers.imread += time.perf_counter() - t0
             if erp is None:
@@ -745,7 +746,7 @@ class Sam3CubemapMasker:
                 pinhole_mask = np.flipud(pinhole_mask)
 
             mask_path = view_dir / f"{frame_stem}.png"
-            cv2.imwrite(str(mask_path), pinhole_mask)
+            imwrite_unicode(mask_path, pinhole_mask, cv2_mod=cv2)
             per_view_removed_pct[view_name] = self._coverage_pct(pinhole_mask == 0)
 
         return per_view_removed_pct
@@ -759,7 +760,7 @@ class Sam3CubemapMasker:
         """Persist the merged ERP keep-mask for artifact parity/debugging."""
         erp_masks_root.mkdir(parents=True, exist_ok=True)
         mask_path = erp_masks_root / f"{frame_stem}.png"
-        cv2.imwrite(str(mask_path), erp_keep_mask)
+        imwrite_unicode(mask_path, erp_keep_mask, cv2_mod=cv2)
 
     def cleanup(self) -> None:
         """Release SAM 3 backend resources."""

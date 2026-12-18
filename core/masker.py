@@ -38,6 +38,7 @@ from .backends import (
     VideoTrackingBackend,
 )
 from .reframer import create_rotation_matrix
+from .win_paths import imread_unicode, imwrite_unicode
 
 logger = logging.getLogger(__name__)
 
@@ -1282,7 +1283,7 @@ class Masker:
 
         for fi, frame_file in enumerate(frame_files):
             with timer.time("cubemap_p1_imread"):
-                erp = cv2.imread(str(frame_file))
+                erp = imread_unicode(frame_file, cv2_mod=cv2)
             if erp is None:
                 continue
 
@@ -1403,7 +1404,7 @@ class Masker:
             mask_out_path = mask_view_dir / f"{frame_stem}.png"
 
             with timer.time("cubemap_imread"):
-                img = cv2.imread(str(img_path))
+                img = imread_unicode(img_path, cv2_mod=cv2)
             if img is None:
                 continue
 
@@ -1440,7 +1441,7 @@ class Masker:
                 unmasked_count += 1
 
             with timer.time("cubemap_write_mask"):
-                cv2.imwrite(str(mask_out_path), keep_mask)
+                imwrite_unicode(mask_out_path, keep_mask, cv2_mod=cv2)
 
             # Record cubemap diagnostics
             if cfg.enable_diagnostics:
@@ -1704,7 +1705,7 @@ class Masker:
             if d is None:
                 continue
 
-            erp = cv2.imread(str(frame_files[i]))
+            erp = imread_unicode(frame_files[i], cv2_mod=cv2)
             if erp is None:
                 continue
 
@@ -2525,7 +2526,7 @@ class Masker:
                             continue
 
                         stem = frame_order[frame_idx]
-                        erp = cv2.imread(str(frame_files[frame_idx]))
+                        erp = imread_unicode(frame_files[frame_idx], cv2_mod=cv2)
                         if erp is None:
                             continue
 
@@ -2748,7 +2749,7 @@ class Masker:
                             continue
 
                         stem = frame_order[frame_idx]
-                        erp = cv2.imread(str(frame_files[frame_idx]))
+                        erp = imread_unicode(frame_files[frame_idx], cv2_mod=cv2)
                         if erp is None:
                             continue
 
@@ -3221,7 +3222,7 @@ class Masker:
 
             for fi, frame_file in enumerate(frame_files):
                 with timer.time("p1_imread"):
-                    erp = cv2.imread(str(frame_file))
+                    erp = imread_unicode(frame_file, cv2_mod=cv2)
                 if erp is None:
                     continue
 
@@ -3302,7 +3303,7 @@ class Masker:
             for si, stem in enumerate(frame_order):
                 merged = primary_masks[stem]
                 inverted = ((merged == 0).astype(np.uint8)) * 255
-                cv2.imwrite(str(out_path / f"{stem}.png"), inverted)
+                imwrite_unicode(out_path / f"{stem}.png", inverted, cv2_mod=cv2)
                 masked_count += 1
 
                 # Record final mask stats for diagnostics

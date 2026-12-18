@@ -20,7 +20,6 @@ from typing import List
 import numpy as np
 
 from .presets import ViewConfig
-from .reframer import create_rotation_matrix
 
 
 def rotation_matrix_to_quaternion(R: np.ndarray) -> list[float]:
@@ -117,6 +116,8 @@ def generate_rig_config(view_config: ViewConfig) -> list[dict]:
     if not views:
         return [{"cameras": []}]
 
+    from .reframer import create_rotation_matrix
+
     ref_yaw, ref_pitch, _ref_fov, _ref_name, _ref_flip = views[0]
     R_ref = create_rotation_matrix(ref_yaw, ref_pitch)
 
@@ -162,41 +163,69 @@ def write_dual_fisheye_rig_config(
     output_path: str,
     baseline_m: float = 0.025,
     rotation_quat: list[float] | None = None,
+    rig_layout: str = "back_to_back",
 ) -> str:
     """Write a two-sensor rig config for dual fisheye cameras.
 
-    Front lens is the reference sensor (identity). Back lens is rotated
-    180 deg around Y with a translational offset along -Z in the back
-    camera's frame.
+    Supports two physical lens layouts:
+      - ``"back_to_back"`` (default, 360° dual-fisheye e.g. Insta360 X4/X5,
+        DJI Osmo 360): ``front/`` is the reference sensor (identity); ``back/``
+        is rotated 180 deg around Y with translational offset ``[0, 0, -baseline_m]``
+        in the back camera's frame.
+      - ``"side_by_side"`` (3D180 / VR180 stereo dual-fisheye e.g. Qoocam 3
+        Ultra 3D180, Canon Dual Fisheye): ``front/`` (left eye) is the
+        reference sensor (identity); ``back/`` (right eye) faces the same
+        forward direction (identity rotation ``[1, 0, 0, 0]``) with horizontal
+        IPD offset ``[-baseline_m, 0, 0]`` in the right camera's frame
+        (since the right camera sits at ``+baseline_m`` along the left/rig
+        camera's ``+X`` axis).
 
     Args:
         output_path: JSON file path to write.
-        baseline_m: Inter-lens baseline in metres (default 25mm).
-        rotation_quat: [qw, qx, qy, qz] for back sensor's
-            cam_from_rig rotation. Default: 180 deg Y = [0, 0, 1, 0].
+        baseline_m: Inter-lens baseline in metres (default 0.025m = 25mm for
+            back-to-back; typical 3D180 IPD is ~0.065m = 65mm).
+        rotation_quat: Optional [qw, qx, qy, qz] override for the second
+            sensor's ``cam_from_rig`` rotation.
+        rig_layout: ``"back_to_back"`` or ``"side_by_side"``.
 
     Returns:
         Absolute path to the written file.
     """
-    if rotation_quat is None:
-        rotation_quat = [0, 0, 1, 0]
+    baseline_m = float(baseline_m)
+    if baseline_m <= 0:
+        raise ValueError(f"baseline_m must be positive, got {baseline_m}")
 
-    # cam_from_rig_translation: rig origin (front sensor) expressed in
-    # back camera's coordinate system. Back's +Z points opposite to
-    # front's +Z, so rig origin is at -baseline along back's Z.
-    translation = [0.0, 0.0, -baseline_m]
-
-    # Spec §4.5 sign assertion
-    assert translation[2] < 0, (
-        f"cam_from_rig_translation Z must be negative, got {translation[2]}"
-    )
+    if rig_layout == "back_to_back":
+        if rotation_quat is None:
+            rotation_quat = [0.0, 0.0, 1.0, 0.0]
+        # cam_from_rig_translation: rig origin (front sensor) expressed in
+        # back camera's coordinate system. Back's +Z points opposite to
+        # front's +Z, so rig origin is at -baseline along back's Z.
+        translation = [0.0, 0.0, -baseline_m]
+        assert translation[2] < 0, (
+            f"cam_from_rig_translation Z must be negative, got {translation[2]}"
+        )
+    elif rig_layout == "side_by_side":
+        if rotation_quat is None:
+            rotation_quat = [1.0, 0.0, 0.0, 0.0]
+        # Stereo 3D180: both lenses look forward (+Z); right lens (back/)
+        # sits at +baseline_m along left/rig's +X axis, so rig origin in
+        # right camera coordinates is [-baseline_m, 0, 0].
+        translation = [-baseline_m, 0.0, 0.0]
+        assert translation[0] < 0, (
+            f"side_by_side cam_from_rig_translation X must be negative, got {translation[0]}"
+        )
+    else:
+        raise ValueError(
+            f"Unsupported rig_layout {rig_layout!r}; expected 'back_to_back' or 'side_by_side'"
+        )
 
     rig = [{
         "cameras": [
             {"image_prefix": "front/", "ref_sensor": True},
             {
                 "image_prefix": "back/",
-                "cam_from_rig_rotation": rotation_quat,
+                "cam_from_rig_rotation": list(rotation_quat),
                 "cam_from_rig_translation": translation,
             },
         ]
@@ -204,5 +233,5 @@ def write_dual_fisheye_rig_config(
 
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(rig, indent=2))
+    out.write_text(json.dumps(rig, indent=2), encoding="utf-8")
     return str(out.resolve())

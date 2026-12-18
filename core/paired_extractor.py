@@ -32,6 +32,7 @@ from typing import Callable, List, Optional, Tuple
 import cv2
 
 from .osv_handler import OSVHandler
+from .win_paths import imwrite_unicode
 
 
 # ---------------------------------------------------------------------------
@@ -349,11 +350,11 @@ class PairedExtractor:
         path.parent.mkdir(parents=True, exist_ok=True)
         ext = config.output_format.lower()
         if ext in ("jpg", "jpeg"):
-            cv2.imwrite(str(path), frame, [cv2.IMWRITE_JPEG_QUALITY, int(config.quality)])
+            imwrite_unicode(path, frame, [cv2.IMWRITE_JPEG_QUALITY, int(config.quality)], cv2_mod=cv2)
         elif ext == "png":
-            cv2.imwrite(str(path), frame, [cv2.IMWRITE_PNG_COMPRESSION, 6])
+            imwrite_unicode(path, frame, [cv2.IMWRITE_PNG_COMPRESSION, 6], cv2_mod=cv2)
         else:
-            cv2.imwrite(str(path), frame)
+            imwrite_unicode(path, frame, cv2_mod=cv2)
 
     @staticmethod
     def _fixed_frame_indices(start_frame: int, end_frame: int, window_size: int) -> List[int]:
@@ -766,10 +767,10 @@ class PairedExtractor:
                     frame = cv2.cvtColor(frame, bgr_code)
                 ext = config.output_format
                 if ext in ("jpg", "jpeg"):
-                    cv2.imwrite(str(filepath), frame,
-                                [cv2.IMWRITE_JPEG_QUALITY, int(config.quality)])
+                    imwrite_unicode(filepath, frame,
+                                    [cv2.IMWRITE_JPEG_QUALITY, int(config.quality)], cv2_mod=cv2)
                 else:
-                    cv2.imwrite(str(filepath), frame)
+                    imwrite_unicode(filepath, frame, cv2_mod=cv2)
 
             # -- Output tracking --
 

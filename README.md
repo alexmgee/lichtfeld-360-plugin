@@ -6,6 +6,8 @@ An end-to-end 360° capture pipeline for LichtFeld Studio. Drop in a video from 
 
 The plugin works entirely inside LichtFeld Studio's UI. No command-line tools, no manual COLMAP runs, no separate masking step. Select a video, choose your settings, click Process.
 
+> **New here?** See the step-by-step **[Tutorial & User Guide](TUTORIAL.md)** for walkthroughs covering Insta360 `.insv`, DJI `.osv`, pre-stitched ERP `.mp4`, 3D180 stereo & 16-bit DNG stills, SAM 3 setup, GPS metric scaling, and VRAM recommendations.
+
 ## How It Works
 
 The pipeline runs in six stages, each configurable from the plugin panel:
@@ -30,8 +32,9 @@ The pipeline runs in six stages, each configurable from the plugin panel:
 | .OSV container | DJI Osmo 360 | Dual fisheye, camera family auto-detected |
 | .INSV container | Insta360 cameras | Dual fisheye, camera family auto-detected |
 | Front + back .mp4 | Pre-split fisheye lens pair | Two-file mode for graded or externally processed footage |
-| Single-lens fisheye video | One fisheye lens, 1:1 frame (e.g. 3840×3840) | Fisheye → Video; solved as one OPENCV_FISHEYE camera, no rig. Non-square fisheye is planned |
-| Image folder | Already-extracted frames | Equirectangular, dual fisheye (one folder or two), or single-lens fisheye; skips extraction |
+| Single-lens fisheye video | One fisheye lens, 1:1 frame (e.g. 3840×3840) | Fisheye → Video; solved as one OPENCV_FISHEYE camera, no rig. Non-square fisheye is supported via Image Folder |
+| 3D180 stereo video / stills | 2:1 side-by-side VR180 video (`.mp4`/`.mov`) or stills (`.jpg`/`.png`/`.tif`/`.dng`, e.g. Qoocam 3 Ultra 13888×6944) | Fisheye + **Lens Layout: 3D180 Stereo (Side-by-Side)**; splits L/R halves, enables forward stereo rig + same-frame stereo matching |
+| Image folder | Already-extracted frames (`.jpg`, `.png`, `.tif`, `.tiff`, `.dng`) | Equirectangular, dual fisheye (one folder `front_`/`back_` or `left_`/`right_` or 2:1 SBS, or two folders), or single-lens fisheye; skips extraction |
 
 ### Select Image Folder
 
@@ -208,7 +211,7 @@ Then restart LichtFeld Studio.
 
    **Masking** — Enable masking and enter prompt keywords (e.g. `person, tripod`). SAM 3 detects and masks matching objects in every frame.
 
-   **Reframe & Alignment** — `Preset` selects the virtual camera rig layout (Pinhole mode). `Features` chooses the extractor (SIFT, ALIKED N16 rot, ALIKED N32). `Matcher Type` chooses the matcher (Bruteforce or LightGlue). `Matcher` selects pair strategy (Sequential with configurable overlap, or Exhaustive). `Mapper` selects Incremental (supports rig constraints) or Global/GLOMAP (faster, no rig support). `BA Solver` picks the bundle-adjustment backend: Hybrid (default), Caspar, Ceres GPU, or Ceres CPU.
+   **Reframe & Alignment** — `Preset` selects the virtual camera rig layout (Pinhole mode). `Features` chooses the extractor (SIFT, ALIKED N16 rot, ALIKED N32). `Matcher Type` chooses the matcher (Bruteforce or LightGlue). `Matcher` selects pair strategy (Sequential with configurable overlap, or Exhaustive). `Lens Layout` & **Dual-lens rig constraint** (dual fisheye) lock front/back (360°, default 25 mm) or left/right (3D180 stereo, default 65 mm) lenses rigidly while letting BA refine the exact relative offset. **Use GPS priors** reads embedded EXIF / Insta360 `.insv` / video / GPX / SRT / CSV GPS for COLMAP spatial matching and real-world metric scaling (`1 unit = 1 m`, gravity-aligned). `Mapper` selects Incremental (supports rig constraints) or Global/GLOMAP (faster, no rig support). `BA Solver` picks the bundle-adjustment backend: Hybrid (default), Caspar, Ceres GPU, or Ceres CPU.
 
    **Output Quality** — `Crop Size` sets pinhole view resolution. `COLMAP Preset` (Normal / High / Custom) snaps max features, max image size, and the match budget to per-mode defaults; `Match Limit` (Fast / Balanced / Default / High / Custom) picks the per-pair match budget, and `Max. Matches` sets the cap directly.
 

@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional, Sequence
 
 from .pycolmap_guard import verify_pycolmap_provenance
+from .run_spec import MATCH_BUDGETS
 
 logger = logging.getLogger(__name__)
 
@@ -57,12 +58,6 @@ _RE_GLOMAP_BA_ITER = re.compile(r"Global bundle adjustment iteration (\d+) / (\d
 _RE_GLOG_ERROR = re.compile(r"^[EF]\d{8} ")
 
 _IMAGE_EXTENSIONS = frozenset((".jpg", ".jpeg", ".png"))
-MATCH_BUDGETS = {
-    "fast": 8192,
-    "balanced": 16384,
-    "default": 32768,
-    "high": 65536,
-}
 
 
 def _try_set_attr(obj, attr: str, value) -> bool:
@@ -81,6 +76,113 @@ def _count_images(directory: Path) -> int:
         if f.suffix.lower() in _IMAGE_EXTENSIONS:
             count += 1
     return count
+
+
+def _enforce_max_features_cap(
+    database_path: str,
+    max_features: int,
+    log_fn: Callable[[str], None],
+) -> tuple[int, int, int]:
+    """Strictly cap per-image keypoints and descriptors in ``database.db``.
+
+    COLMAP's ``SiftGPU`` uses coarse octave-level truncation (``-tc2``) plus
+    multi-orientation expansion, so setting ``sift.max_num_features = 8192``
+    can still write 12k-24k+ features per high-res fisheye image. LightGlue's
+    O(N^2) self-attention then blows up VRAM and OOMs / falls back to CPU
+    (issue #17).
+
+    Keeps the top ``max_features`` keypoints ranked by affine scale
+    (``|a11*a22 - a12*a21|``, matching COLMAP's ``ExtractTopScaleFeatures``)
+    along with their matching descriptor rows.
+
+    Returns ``(trimmed_images, max_before, max_after)``.
+    """
+    if max_features <= 0:
+        return (0, 0, 0)
+
+    import sqlite3
+    import numpy as np
+
+    con = sqlite3.connect(database_path)
+    try:
+        over_rows = con.execute(
+            "SELECT image_id, rows, cols, data FROM keypoints WHERE rows > ?",
+            (int(max_features),),
+        ).fetchall()
+        if not over_rows:
+            return (0, 0, 0)
+
+        trimmed = 0
+        max_before = 0
+        max_after = 0
+
+        with con:
+            for image_id, kp_rows, kp_cols, kp_blob in over_rows:
+                max_before = max(max_before, int(kp_rows))
+                if not kp_blob or kp_cols <= 0:
+                    continue
+                if len(kp_blob) != kp_rows * kp_cols * 4:
+                    log_fn(
+                        f"Step 1: Skipping feature cap for image_id={image_id} "
+                        f"(unexpected keypoint blob size {len(kp_blob)} for {kp_rows}x{kp_cols})"
+                    )
+                    continue
+
+                ds_row = con.execute(
+                    "SELECT rows, cols, data FROM descriptors WHERE image_id = ?",
+                    (image_id,),
+                ).fetchone()
+                if ds_row is None:
+                    continue
+                ds_rows, ds_cols, ds_blob = ds_row
+                if ds_rows != kp_rows or not ds_blob or ds_cols <= 0 or (len(ds_blob) % ds_rows) != 0:
+                    log_fn(
+                        f"Step 1: Skipping feature cap for image_id={image_id} "
+                        f"(descriptor mismatch: kp_rows={kp_rows}, ds_rows={ds_rows})"
+                    )
+                    continue
+
+                kps = np.frombuffer(kp_blob, dtype=np.float32).reshape(kp_rows, kp_cols)
+                if kp_cols >= 6:
+                    # COLMAP affine keypoint [x, y, a11, a12, a21, a22]: |det(A)| = scale^2
+                    scores = np.abs(kps[:, 2] * kps[:, 5] - kps[:, 3] * kps[:, 4])
+                elif kp_cols >= 3:
+                    scores = np.abs(kps[:, 2])
+                else:
+                    scores = None
+
+                if scores is not None:
+                    # Top max_features by largest scale (descending)
+                    top_idx = np.argpartition(scores, -max_features)[-max_features:]
+                    order = np.argsort(-scores[top_idx], kind="stable")
+                    keep_idx = top_idx[order]
+                else:
+                    keep_idx = np.arange(max_features, dtype=np.int64)
+
+                kps_capped = np.ascontiguousarray(kps[keep_idx])
+                ds_row_bytes = len(ds_blob) // ds_rows
+                ds_arr = np.frombuffer(ds_blob, dtype=np.uint8).reshape(ds_rows, ds_row_bytes)
+                ds_capped = np.ascontiguousarray(ds_arr[keep_idx])
+
+                con.execute(
+                    "UPDATE keypoints SET rows = ?, data = ? WHERE image_id = ?",
+                    (int(max_features), kps_capped.tobytes(), image_id),
+                )
+                con.execute(
+                    "UPDATE descriptors SET rows = ?, data = ? WHERE image_id = ?",
+                    (int(max_features), ds_capped.tobytes(), image_id),
+                )
+                trimmed += 1
+                max_after = max(max_after, int(max_features))
+
+        if trimmed > 0:
+            log_fn(
+                f"Step 1: Enforced max_num_features={max_features} cap on "
+                f"{trimmed} image(s) (max keypoints {max_before} -> {max_after})"
+            )
+        return (trimmed, max_before, max_after)
+    finally:
+        con.close()
 
 
 def _trim_process_memory() -> None:
@@ -421,6 +523,15 @@ class ColmapConfig:
     sift_domain_size_pooling: bool = False
     # Re-match verified pairs under epipolar guidance (extra pass on hard pairs)
     guided_matching: bool = False
+    # Skip matching pairs from the same rig frame (True for 360° back-to-back &
+    # reframed pinhole rigs; False for 3D180 side-by-side stereo where left/right
+    # lenses share ~95% forward overlap).
+    skip_image_pairs_in_same_frame: bool = True
+    # Embedded GPS priors (issue #7): mapping image name/stem -> GpsFix
+    gps_priors: Optional[dict] = None
+    use_gps_spatial_matching: bool = False
+    gps_max_distance_m: float = 50.0
+    align_to_gps: bool = False
     # COLMAP 4.1 features
     feature_type: str = "sift"        # "sift", "aliked_n16rot", "aliked_n32"
     matcher_type: str = "bruteforce"  # "bruteforce", "lightglue"
@@ -463,6 +574,10 @@ class ColmapResult:
     partial_frame_examples: list[str] = field(default_factory=list)
     dropped_frame_examples: list[str] = field(default_factory=list)
     num_points3d: int = 0
+    gps_aligned: bool = False
+    gps_scale: float = 0.0
+    gps_median_error_m: float = 0.0
+    gps_inlier_cameras: int = 0
     elapsed_sec: float = 0.0
     error: str = ""
 
@@ -538,7 +653,45 @@ CancelCheck = Callable[[], bool]
 
 _PLUGIN_DIR = Path(__file__).resolve().parent.parent
 _PLUGIN_LIB_DIR = str(_PLUGIN_DIR / "lib")
-_VENV_PYTHON = str(_PLUGIN_DIR / ".venv" / "Scripts" / "python.exe")
+_VENV_PYTHON = str(
+    _PLUGIN_DIR / ".venv" / ("Scripts" if os.name == "nt" else "bin")
+    / ("python.exe" if os.name == "nt" else "python")
+)
+
+
+def _build_colmap_subprocess_env(
+    plugin_dir: Path = _PLUGIN_DIR,
+    base_env: Optional[dict[str, str]] = None,
+) -> tuple[dict[str, str], list[str]]:
+    """Build environment and extra Windows DLL directories for COLMAP workers.
+
+    On Windows, ``onnxruntime_providers_cuda.dll`` dynamically loads unmangled
+    CUDA 12 / cuDNN 9 DLLs (``cublasLt64_12.dll``, ``cudnn64_9.dll``, etc.)
+    via standard Win32 LoadLibrary search order, which consults ``PATH``.
+    Prepending ``.venv/Lib/site-packages/torch/lib`` and ``pycolmap.libs`` to
+    ``PATH`` lets LightGlue and ALIKED run on fresh machines that only have
+    NVIDIA display drivers (no system CUDA Toolkit — issue #15).
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    extra_dirs: list[str] = []
+    if os.name == "nt":
+        from .ort_provider_repair import collect_cuda_dll_dirs
+
+        extra_dirs = [str(d) for d in collect_cuda_dll_dirs(plugin_dir)]
+        if extra_dirs:
+            cur_path = env.get("PATH", "")
+            existing_norm = {
+                os.path.normcase(p.strip().strip('"'))
+                for p in cur_path.split(os.pathsep)
+                if p.strip()
+            }
+            prepend = [
+                d for d in extra_dirs
+                if os.path.normcase(d) not in existing_norm
+            ]
+            if prepend:
+                env["PATH"] = os.pathsep.join(prepend + ([cur_path] if cur_path else []))
+    return env, extra_dirs
 
 # Bundled faiss-format vocabulary trees (pycolmap 4.1+, COLMAP post-May 2025).
 # One per feature type — COLMAP requires matching feature type.
@@ -699,27 +852,32 @@ class ColmapRunner:
                     }
 
         spec = {"fn_name": fn_name, "fn_kwargs": serialized_kwargs}
-        with open(kwargs_path, "w") as f:
+        with open(kwargs_path, "w", encoding="utf-8") as f:
             _json.dump(spec, f)
+
+        sub_env, extra_dll_dirs = _build_colmap_subprocess_env(_PLUGIN_DIR)
+        dll_dirs_arg = os.pathsep.join(extra_dll_dirs) if extra_dll_dirs else _PLUGIN_LIB_DIR
 
         # Build the inline script that handles pickle deserialization
         script = r'''
 import json, os, sys, traceback, pickle, base64
 
-lib_dir, kwargs_path, result_path = sys.argv[1], sys.argv[2], sys.argv[3]
+dll_dirs_arg, kwargs_path, result_path = sys.argv[1], sys.argv[2], sys.argv[3]
 
-if os.name == "nt" and lib_dir:
-    try:
-        os.add_dll_directory(lib_dir)
-    except OSError:
-        pass
+if os.name == "nt" and dll_dirs_arg:
+    for _d in dll_dirs_arg.split(os.pathsep):
+        if _d and os.path.isdir(_d):
+            try:
+                os.add_dll_directory(_d)
+            except OSError:
+                pass
 
 try:
     import pycolmap
     pycolmap.logging.logtostderr = True
     pycolmap.logging.verbose_level = 1
 
-    with open(kwargs_path, "r") as f:
+    with open(kwargs_path, "r", encoding="utf-8") as f:
         spec = json.load(f)
 
     fn_name = spec["fn_name"]
@@ -743,12 +901,12 @@ try:
 
     fn = getattr(pycolmap, fn_name, None)
     if fn is None:
-        with open(result_path, "w") as f:
+        with open(result_path, "w", encoding="utf-8") as f:
             json.dump({"status": "error", "detail": f"pycolmap.{fn_name} not found"}, f)
         sys.exit(1)
 
     fn(**fn_kwargs)
-    with open(result_path, "w") as f:
+    with open(result_path, "w", encoding="utf-8") as f:
         json.dump({"status": "ok"}, f)
 
 except Exception as exc:
@@ -756,7 +914,7 @@ except Exception as exc:
     sys.stderr.write(traceback.format_exc())
     sys.stderr.flush()
     try:
-        with open(result_path, "w") as f:
+        with open(result_path, "w", encoding="utf-8") as f:
             json.dump({"status": "error", "detail": str(exc)}, f)
     except Exception:
         pass
@@ -767,9 +925,10 @@ except Exception as exc:
         _sp_flags = {"creationflags": _sp.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
         proc = _sp.Popen(
-            [_VENV_PYTHON, "-c", script, _PLUGIN_LIB_DIR, kwargs_path, result_path],
+            [_VENV_PYTHON, "-c", script, dll_dirs_arg, kwargs_path, result_path],
             stderr=stderr_fh,
             stdout=_sp.DEVNULL,
+            env=sub_env,
             **_sp_flags,
         )
         self._active_proc = proc
@@ -800,7 +959,8 @@ except Exception as exc:
         result = None
         try:
             if os.path.exists(result_path):
-                result = _json.loads(open(result_path, "r").read())
+                with open(result_path, "r", encoding="utf-8") as rf:
+                    result = _json.loads(rf.read())
         except Exception:
             pass
 
@@ -1078,12 +1238,17 @@ except Exception as exc:
             if extraction_gpu_requested and extraction_opts is not None and "Cancelled" not in str(exc):
                 _log(f"Step 1: GPU extraction failed ({exc}), retrying CPU")
                 _try_set_attr(extraction_opts, "use_gpu", False)
+                if hasattr(pycolmap, "Device"):
+                    extract_kwargs["device"] = pycolmap.Device.cpu
                 self._run_colmap_in_subprocess(
                     "features", "extract_features", extract_kwargs,
                     _parse_extraction, _log,
                 )
             else:
                 raise
+
+        if sift_max_num_features > 0:
+            _enforce_max_features_cap(database_path, sift_max_num_features, _log)
 
         _log("Step 1: Feature extraction complete")
         self._progress("features", 1.0, f"Feature extraction complete ({total_images} images)")
@@ -1124,6 +1289,16 @@ except Exception as exc:
             _log("Step 2: No rig config specified, skipping")
 
         # ================================================
+        # STEP 2b: WRITE GPS POSE PRIORS (optional, #7)
+        # ================================================
+        num_gps_priors = 0
+        if self._config.gps_priors:
+            from .gps_priors import write_gps_priors_to_database
+            num_gps_priors = write_gps_priors_to_database(
+                database_path, self._config.gps_priors, log_fn=_log,
+            )
+
+        # ================================================
         # STEP 3: FEATURE MATCHING
         # ================================================
         self._ensure_not_cancelled()
@@ -1138,8 +1313,15 @@ except Exception as exc:
         matching_opts = pycolmap.FeatureMatchingOptions()
         matching_gpu_requested = _try_set_attr(matching_opts, "use_gpu", True)
         _try_set_attr(matching_opts, "max_num_matches", self._config.sift_max_num_matches)
-        _try_set_attr(matching_opts, "rig_verification", True)
-        _try_set_attr(matching_opts, "skip_image_pairs_in_same_frame", True)
+        # Rig verification checks pairs against the unrefined rig prior in the
+        # database. Enable it only for exact pinned rigs (e.g. reframed pinhole);
+        # physical dual-fisheye rigs carry an approximate prior refined by BA.
+        _try_set_attr(matching_opts, "rig_verification", not self._config.refine_sensor_from_rig)
+        _try_set_attr(
+            matching_opts,
+            "skip_image_pairs_in_same_frame",
+            self._config.skip_image_pairs_in_same_frame,
+        )
         _try_set_attr(matching_opts, "guided_matching", self._config.guided_matching)
 
         # Set compound matcher type (e.g. SIFT_LIGHTGLUE, ALIKED_BRUTEFORCE)
@@ -1210,6 +1392,14 @@ except Exception as exc:
                 _try_set_attr(vocab_opts, "num_nearest_neighbors", 5)
                 match_kwargs["pairing_options"] = vocab_opts
             fn_name = "match_vocabtree"
+        elif matcher_name == "spatial":
+            if hasattr(pycolmap, "SpatialPairingOptions"):
+                spatial_opts = pycolmap.SpatialPairingOptions()
+                _try_set_attr(spatial_opts, "max_distance", float(self._config.gps_max_distance_m))
+                _try_set_attr(spatial_opts, "max_num_neighbors", 50)
+                _try_set_attr(spatial_opts, "ignore_z", True)
+                match_kwargs["pairing_options"] = spatial_opts
+            fn_name = "match_spatial"
         else:  # exhaustive
             if hasattr(pycolmap, "ExhaustivePairingOptions"):
                 exhaustive_opts = pycolmap.ExhaustivePairingOptions()
@@ -1241,12 +1431,48 @@ except Exception as exc:
             if matching_gpu_requested and "Cancelled" not in str(exc):
                 _log(f"Step 3: GPU matching failed ({exc}), retrying CPU")
                 _try_set_attr(matching_opts, "use_gpu", False)
+                if hasattr(pycolmap, "Device"):
+                    match_kwargs["device"] = pycolmap.Device.cpu
                 self._run_colmap_in_subprocess(
                     "matching", fn_name, match_kwargs,
                     _parse_matching, _log,
                 )
             else:
                 raise
+
+        # Optional additive GPS spatial matching pass when Sequential + GPS enabled
+        if (
+            self._config.use_gps_spatial_matching
+            and num_gps_priors >= 2
+            and matcher_name != "exhaustive"
+            and fn_name != "match_spatial"
+            and hasattr(pycolmap, "match_spatial")
+        ):
+            self._ensure_not_cancelled()
+            _log(
+                f"Step 3b: Running GPS spatial matching pass "
+                f"(priors={num_gps_priors}, max_distance={self._config.gps_max_distance_m}m)"
+            )
+            self._progress("matching", 0.85, "GPS spatial matching...")
+            spatial_kwargs: dict = {
+                "database_path": database_path,
+                "matching_options": matching_opts,
+            }
+            if hasattr(pycolmap, "SpatialPairingOptions"):
+                spatial_opts = pycolmap.SpatialPairingOptions()
+                _try_set_attr(spatial_opts, "max_distance", float(self._config.gps_max_distance_m))
+                _try_set_attr(spatial_opts, "max_num_neighbors", 50)
+                _try_set_attr(spatial_opts, "ignore_z", True)
+                spatial_kwargs["pairing_options"] = spatial_opts
+            try:
+                self._run_colmap_in_subprocess(
+                    "matching", "match_spatial", spatial_kwargs,
+                    _parse_matching, _log,
+                )
+            except RuntimeError as exc:
+                if "Cancelled" in str(exc):
+                    raise
+                _log(f"Step 3b: GPS spatial matching warning (continuing with sequential matches): {exc}")
 
         _log("Step 3: Matching complete")
         self._progress("matching", 1.0, "Feature matching complete")
@@ -1384,16 +1610,29 @@ except Exception as exc:
         _log("Step 4: Reading reconstruction from disk")
         reconstruction = pycolmap.Reconstruction()
         sparse_0 = os.path.join(sparse_path, "0")
-        if os.path.isdir(sparse_0):
-            reconstruction.read(sparse_0)
-        elif os.path.isdir(sparse_path):
-            reconstruction.read(sparse_path)
+        model_dir = sparse_0 if os.path.isdir(sparse_0) else sparse_path
+        if os.path.isdir(model_dir):
+            reconstruction.read(model_dir)
         else:
             return ColmapResult(
                 success=False,
                 elapsed_sec=time.monotonic() - t0,
                 error=f"{mapper_name} mapping produced no reconstruction output",
             )
+
+        # Optional Step 4b: Metric Sim(3) GPS alignment (1 unit = 1 meter)
+        gps_report = None
+        if self._config.align_to_gps and self._config.gps_priors and len(reconstruction.images) >= 3:
+            from .gps_priors import align_reconstruction_to_gps
+            gps_report = align_reconstruction_to_gps(
+                model_dir,
+                self._config.gps_priors,
+                report_path=self._output_dir / "metadata" / "gps_alignment.json",
+                log_fn=_log,
+            )
+            if gps_report is not None:
+                reconstruction = pycolmap.Reconstruction()
+                reconstruction.read(model_dir)
 
         num_images = len(reconstruction.images)
         num_points = len(reconstruction.points3D)
@@ -1461,5 +1700,9 @@ except Exception as exc:
             partial_frame_examples=registration.partial_frame_examples,
             dropped_frame_examples=registration.dropped_frame_examples,
             num_points3d=num_points,
+            gps_aligned=gps_report is not None,
+            gps_scale=gps_report.scale if gps_report is not None else 0.0,
+            gps_median_error_m=gps_report.median_error_m if gps_report is not None else 0.0,
+            gps_inlier_cameras=gps_report.inlier_cameras if gps_report is not None else 0,
             elapsed_sec=elapsed,
         )

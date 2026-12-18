@@ -20,7 +20,13 @@ import shutil
 from pathlib import Path
 from typing import Callable, Optional
 
-IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png")
+IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".dng")
+_RAW_OR_TIFF_EXTENSIONS = frozenset((".tif", ".tiff", ".dng"))
+
+
+def is_raw_or_tiff(path) -> bool:
+    """True when *path* is a TIFF/DNG file that needs 8-bit JPEG staging."""
+    return Path(path).suffix.lower() in _RAW_OR_TIFF_EXTENSIONS
 
 
 def _natural_key(name: str):
@@ -84,15 +90,9 @@ def assert_source_outside_output(src, out) -> None:
     return None
 
 
-# Directories every image-folder track writes under the unified layout. The
-# dataset (native and/or pinhole) lives under ``<output>/colmap/**``, plugin
-# masks under ``<output>/masks/**``, and the panel writes ``<output>/metadata/
-# timing.json`` on completion/failure. The dual-lens and ERP image-folder tracks
-# write nothing else, so this list is their complete collision surface.
-# EXCEPTION: the single-lens fisheye image folder runs the single-fisheye
-# pipeline, which owns ``<output>/native/{images,extracted,masks,sparse}`` and
-# REPLACES those directories wholesale. It must therefore use the strict
-# assert_source_outside_output, not assert_source_reads_safe.
+# Directories every image-folder track writes under the unified Output Layout:
+# datasets live under ``<output>/colmap/**``, reusable mask deliverables under
+# ``<output>/masks/**``, and the panel writes ``<output>/metadata/timing.json``.
 _WRITE_DIRS_ALWAYS = ("colmap", "masks", "metadata")
 
 
@@ -129,49 +129,76 @@ def assert_source_reads_safe(source, output) -> None:
     return None
 
 
-def pair_fisheye_one_folder(files) -> list[tuple[Path, Path]]:
-    """Pair front_/back_ dual-fisheye images living in one shared folder.
+def _classify_dual_fisheye_name(name: str) -> Optional[tuple[str, str]]:
+    """Classify a single-folder dual-fisheye filename into ``(slot, key)``.
 
-    Classifies each file by its (case-insensitive) "front"/"back" name
-    prefix, strips a single leading separator (`_`, `-`, or space) from
-    the remainder, and pairs files whose remainder matches
-    case-insensitively. Raises ValueError naming the offending file for
-    anything unclassifiable or left unpaired.
+    ``slot`` is ``"front"`` (or left eye) or ``"back"`` (or right eye).
+    Supports:
+      - ``front`` / ``back`` prefixes (``front_0001.jpg`` / ``back_0001.jpg``)
+      - ``left`` / ``right`` prefixes (``left_0001.jpg`` / ``right_0001.jpg``)
+      - ``_L`` / ``_R`` and ``_left`` / ``_right`` stem suffixes
+        (``frame_0001_L.dng`` / ``frame_0001_R.dng``)
+    """
+    lower_name = name.lower()
+    for prefix, slot in (("front", "front"), ("back", "back"), ("left", "front"), ("right", "back")):
+        if lower_name.startswith(prefix):
+            remainder = name[len(prefix):]
+            if remainder[:1] in ("_", "-", " "):
+                remainder = remainder[1:]
+            return slot, remainder
+
+    p = Path(name)
+    stem = p.stem
+    lower_stem = stem.lower()
+    for suffix, slot in (
+        ("_left", "front"), ("-left", "front"),
+        ("_right", "back"), ("-right", "back"),
+        ("_l", "front"), ("-l", "front"),
+        ("_r", "back"), ("-r", "back"),
+    ):
+        if lower_stem.endswith(suffix) and len(stem) > len(suffix):
+            base = stem[:-len(suffix)]
+            return slot, f"{base}{p.suffix}"
+    return None
+
+
+def pair_fisheye_one_folder(files) -> list[tuple[Path, Path]]:
+    """Pair dual-fisheye images living in one shared folder.
+
+    Supports both 360° ``front``/``back`` prefixes and 3D180 stereo
+    ``left``/``right`` prefixes or ``_L``/``_R`` suffixes. Pairs files whose
+    remaining stem matches case-insensitively. Raises ValueError naming the
+    offending file for anything unclassifiable or left unpaired.
     """
     fronts: dict[str, tuple[str, Path]] = {}
     backs: dict[str, tuple[str, Path]] = {}
 
     for f in files:
         p = Path(f)
-        lower_name = p.name.lower()
-        if lower_name.startswith("front"):
-            remainder = p.name[len("front"):]
-            if remainder[:1] in ("_", "-", " "):
-                remainder = remainder[1:]
-            fronts[remainder.lower()] = (remainder, p)
-        elif lower_name.startswith("back"):
-            remainder = p.name[len("back"):]
-            if remainder[:1] in ("_", "-", " "):
-                remainder = remainder[1:]
-            backs[remainder.lower()] = (remainder, p)
-        else:
+        classified = _classify_dual_fisheye_name(p.name)
+        if classified is None:
             raise ValueError(
-                f"{p.name} is not a front_/back_ file "
-                f"(name must start with 'front' or 'back')"
+                f"{p.name} is not a front_/back_ or left_/right_ file "
+                f"(name must start with 'front'/'back'/'left'/'right' or end with '_L'/'_R')"
             )
+        slot, remainder = classified
+        if slot == "front":
+            fronts[remainder.lower()] = (remainder, p)
+        else:
+            backs[remainder.lower()] = (remainder, p)
 
     for key, (remainder, front_path) in fronts.items():
         if key not in backs:
             raise ValueError(
-                f"Unpaired fisheye file {front_path.name}: no back_ file "
-                f"matches remainder {remainder!r}"
+                f"Unpaired fisheye file {front_path.name}: no matching back_/right_ file "
+                f"for remainder {remainder!r}"
             )
 
     for key, (remainder, back_path) in backs.items():
         if key not in fronts:
             raise ValueError(
-                f"Unpaired fisheye file {back_path.name}: no front_ file "
-                f"matches remainder {remainder!r}"
+                f"Unpaired fisheye file {back_path.name}: no matching front_/left_ file "
+                f"for remainder {remainder!r}"
             )
 
     pairs = [
@@ -263,7 +290,11 @@ def stage_single_lens_frames(
     for i, f in enumerate(files, start=1):
         if cancel_check is not None and cancel_check():
             raise RuntimeError("Cancelled")
-        shutil.copy2(f, dest / f.name)
+        if is_raw_or_tiff(f):
+            from .sbs_fisheye import convert_raw_or_tiff_to_jpeg
+            convert_raw_or_tiff_to_jpeg(f, dest / f"{f.stem}.jpg")
+        else:
+            shutil.copy2(f, dest / f.name)
         staged += 1
         if on_progress is not None:
             on_progress(i, total, f.name)
@@ -296,7 +327,11 @@ def stage_erp_frames(
     for i, f in enumerate(files, start=1):
         if cancel_check is not None and cancel_check():
             raise RuntimeError("Cancelled")
-        shutil.copy2(f, dest / f.name)
+        if is_raw_or_tiff(f):
+            from .sbs_fisheye import convert_raw_or_tiff_to_jpeg
+            convert_raw_or_tiff_to_jpeg(f, dest / f"{f.stem}.jpg")
+        else:
+            shutil.copy2(f, dest / f.name)
         staged += 1
         if on_progress is not None:
             on_progress(i, total, f.name)
@@ -359,10 +394,21 @@ def stage_fisheye_frames(
         if cancel_check is not None and cancel_check():
             raise RuntimeError("Cancelled")
 
-        name_front = f"{i:06d}{Path(front_path).suffix.lower()}"
-        name_back = f"{i:06d}{Path(back_path).suffix.lower()}"
-        shutil.copy2(front_path, front_dest / name_front)
-        shutil.copy2(back_path, back_dest / name_back)
+        if is_raw_or_tiff(front_path):
+            from .sbs_fisheye import convert_raw_or_tiff_to_jpeg
+            name_front = f"{i:06d}.jpg"
+            convert_raw_or_tiff_to_jpeg(front_path, front_dest / name_front)
+        else:
+            name_front = f"{i:06d}{Path(front_path).suffix.lower()}"
+            shutil.copy2(front_path, front_dest / name_front)
+
+        if is_raw_or_tiff(back_path):
+            from .sbs_fisheye import convert_raw_or_tiff_to_jpeg
+            name_back = f"{i:06d}.jpg"
+            convert_raw_or_tiff_to_jpeg(back_path, back_dest / name_back)
+        else:
+            name_back = f"{i:06d}{Path(back_path).suffix.lower()}"
+            shutil.copy2(back_path, back_dest / name_back)
 
         manifest["pairs"].append({
             "pair_index": i,
@@ -513,19 +559,27 @@ def _jpeg_dimensions(data: bytes) -> tuple[int, int]:
 
 
 def _image_dimensions(path) -> tuple[int, int]:
-    """Return (width, height) of a PNG or JPEG by parsing its header only.
+    """Return (width, height) of a PNG, JPEG, TIFF, or DNG image.
 
-    Pure-Python (no cv2) so image-folder stats stay unit-testable without
-    the CUDA/OpenCV DLL bootstrap that full image decode requires.
+    Uses pure-Python header parsing for PNG/JPEG and falls back to Pillow for
+    TIFF/DNG so image-folder stats stay unit-testable without cv2.
     """
-    data = Path(path).read_bytes()
+    p = Path(path)
+    data = p.read_bytes()
     if data[:8] == b"\x89PNG\r\n\x1a\n":
         width = int.from_bytes(data[16:20], "big")
         height = int.from_bytes(data[20:24], "big")
         return width, height
     if data[:2] == b"\xff\xd8":
         return _jpeg_dimensions(data)
-    raise ValueError(f"Unsupported image (not PNG or JPEG): {path}")
+    if data[:4] in (b"II*\x00", b"MM\x00*"):
+        try:
+            from PIL import Image
+            with Image.open(p) as im:
+                return int(im.width), int(im.height)
+        except Exception:
+            pass
+    raise ValueError(f"Unsupported image (not PNG, JPEG, TIFF, or DNG): {path}")
 
 
 def staged_frame_stats(directory) -> tuple[int, int, int]:
@@ -541,3 +595,68 @@ def staged_frame_stats(directory) -> tuple[int, int, int]:
         raise ValueError(f"No images found in {directory}")
     width, height = _image_dimensions(files[0])
     return len(files), width, height
+
+
+def stage_preexisting_lens_masks(
+    pairs, mask_root, staged_masks_root, *, two_folder: bool,
+) -> int:
+    """Stage user-supplied dual-lens PNG masks into COLMAP's staged-name layout.
+
+    Inverse of ``export_lens_mask_deliverable``: two-folder sources expect
+    ``<mask_root>/front/`` + ``<mask_root>/back/``; one-folder sources expect
+    a flat ``<mask_root>/`` holding the same front_/back_ stems as the images.
+    Reuses *pairs* ordering so masks can never drift by a frame. Raises
+    ValueError naming the first missing or non-PNG mask.
+    """
+    root = Path(mask_root)
+    staged = Path(staged_masks_root)
+    copied = 0
+    for i, (front_path, back_path) in enumerate(pairs, start=1):
+        for lens, orig in (("front", front_path), ("back", back_path)):
+            folder = root / lens if two_folder else root
+            stem = Path(orig).stem
+            src = folder / f"{stem}.png"
+            if not src.is_file():
+                wrong_ext = sorted(
+                    p.name for p in folder.glob(f"{stem}.*")
+                    if p.suffix.lower() != ".png"
+                ) if folder.is_dir() else []
+                if wrong_ext:
+                    raise ValueError(
+                        f"Mask for {Path(orig).name} must be a PNG: found "
+                        f"{wrong_ext[0]} in {folder}. COLMAP only reads .png "
+                        "masks, so convert them and re-run."
+                    )
+                raise ValueError(
+                    f"No mask found for {Path(orig).name} (expected {src}). "
+                    "Every frame needs a matching PNG mask -- COLMAP drops any "
+                    "image whose mask is missing."
+                )
+            dest_dir = staged / lens
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest_dir / f"{i:06d}.png")
+            copied += 1
+    return copied
+
+
+def export_lens_mask_deliverable(
+    pairs, staged_masks_root, dest_root, *, two_folder: bool,
+) -> int:
+    """Copy staged-name lens masks (``front/000001.png``) to ``<output>/masks/``
+    keyed to the user's original filenames and mirroring the source structure."""
+    staged = Path(staged_masks_root)
+    dest = Path(dest_root)
+    copied = 0
+    for i, (front_path, back_path) in enumerate(pairs, start=1):
+        for lens, orig in (("front", front_path), ("back", back_path)):
+            src = staged / lens / f"{i:06d}.png"
+            if not src.is_file():
+                continue
+            if two_folder:
+                target = dest / lens / f"{Path(orig).stem}.png"
+            else:
+                target = dest / f"{Path(orig).stem}.png"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, target)
+            copied += 1
+    return copied

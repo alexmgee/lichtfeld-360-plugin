@@ -245,15 +245,7 @@
         <span class="prop-label"></span>
         <span class="status-text status-muted">{{output_mode_note}}</span>
       </div>
-      <div class="setting-row setting-row--dropdown setting-row--dropdown-medium" data-if="show_fisheye_training_output">
-        <span class="prop-label">Training output</span>
-        <select data-value="fisheye_training_output_idx">
-          <option value="0" selected>Native</option>
-          <option value="1">Pinhole</option>
-          <option value="2">Both</option>
-        </select>
-      </div>
-      <div class="setting-row setting-row--dropdown setting-row--dropdown-medium" data-if="show_image_training_output">
+      <div class="setting-row setting-row--dropdown setting-row--dropdown-medium" data-if="show_training_output">
         <span class="prop-label">Training output</span>
         <select data-value="training_output_idx">
           <option value="0" selected>Native</option>
@@ -625,6 +617,53 @@
         <div class="loop-closure-group">
           <input type="checkbox" data-checked="guided_matching_enabled" id="guided_matching_cb"/>
           <label class="checkbox-label" for="guided_matching_cb">Guided matching</label>
+        </div>
+      </div>
+      <div class="setting-row setting-row--dropdown" style="z-index: 33;" data-if="show_dual_fisheye_rig">
+        <span class="prop-label">Lens Layout</span>
+        <select data-value="dual_fisheye_layout_idx">
+          <option value="0" selected>360&#xb0; Back-to-Back</option>
+          <option value="1">3D180 Stereo (Side-by-Side)</option>
+        </select>
+      </div>
+      <div class="setting-row" data-if="show_dual_fisheye_rig">
+        <span class="prop-label"></span>
+        <div class="loop-closure-group">
+          <input type="checkbox" data-checked="dual_fisheye_rig_enabled" id="dual_fisheye_rig_cb"/>
+          <label class="checkbox-label" for="dual_fisheye_rig_cb">Dual-lens rig constraint</label>
+        </div>
+      </div>
+      <div class="setting-row setting-row--aligned" data-if="show_dual_fisheye_rig_baseline">
+        <span class="setting-row__label-col">Lens Baseline</span>
+        <div class="setting-row__control-col setting-row__control-col--slider">
+          <input type="range" class="setting-slider" data-value="dual_fisheye_baseline_mm_str" min="5" max="150" step="1" />
+          <span class="slider-value">{{dual_fisheye_baseline_mm_str}} mm</span>
+        </div>
+      </div>
+      <div class="setting-row" data-if="show_dual_fisheye_rig_baseline">
+        <span class="prop-label"></span>
+        <span class="status-text status-muted">Locks front/back or left/right lenses rigidly across frames; BA refines exact offset.</span>
+      </div>
+      <div class="setting-row">
+        <span class="prop-label"></span>
+        <div class="loop-closure-group">
+          <input type="checkbox" data-checked="use_gps_enabled" id="use_gps_cb"/>
+          <label class="checkbox-label" for="use_gps_cb">Use GPS priors (spatial + metric scale)</label>
+        </div>
+      </div>
+      <div class="setting-row setting-row--aligned" data-if="show_gps_options">
+        <span class="setting-row__label-col">GPS Radius</span>
+        <div class="setting-row__control-col setting-row__control-col--slider">
+          <input type="range" class="setting-slider" data-value="gps_max_distance_str" min="5" max="200" step="5" />
+          <span class="slider-value">{{gps_max_distance_str}} m</span>
+        </div>
+      </div>
+      <div class="setting-row" data-if="show_gps_options">
+        <span class="prop-label">GPS Sidecar</span>
+        <div class="path-browse-row">
+          <div class="path-box path-box--small">{{gps_file_text}}</div>
+          <button class="btn btn--secondary btn--compact" data-event-click="select_gps_file">Choose</button>
+          <button class="btn btn--secondary btn--compact" data-event-click="clear_gps_file">Clear</button>
         </div>
       </div>
       <div class="setting-row setting-row--dropdown" style="z-index: 32;" data-if="show_mapper_select">

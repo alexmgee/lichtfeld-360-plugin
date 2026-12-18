@@ -32,6 +32,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from .win_paths import imwrite_unicode
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -461,10 +463,10 @@ class SharpestExtractor:
                     frame = cv2.cvtColor(frame, bgr_code)
                 ext = config.output_format
                 if ext in ("jpg", "jpeg"):
-                    cv2.imwrite(str(filepath), frame,
-                                [cv2.IMWRITE_JPEG_QUALITY, config.quality])
+                    imwrite_unicode(filepath, frame,
+                                    [cv2.IMWRITE_JPEG_QUALITY, config.quality], cv2_mod=cv2)
                 else:
-                    cv2.imwrite(str(filepath), frame)
+                    imwrite_unicode(filepath, frame, cv2_mod=cv2)
 
             # -- Output setup --
 
@@ -732,8 +734,8 @@ class SharpestExtractor:
                     continue
 
                 out_name = f"{stem}{i + 1:05d}.jpg"
-                cv2.imwrite(str(out / out_name), frame,
-                            [cv2.IMWRITE_JPEG_QUALITY, config.quality])
+                imwrite_unicode(out / out_name, frame,
+                                [cv2.IMWRITE_JPEG_QUALITY, config.quality], cv2_mod=cv2)
                 frame_paths.append(str(out / out_name))
 
                 if progress_callback:
@@ -807,10 +809,10 @@ class SharpestExtractor:
                 out_name = f"{stem}{i + 1:05d}.{ext}"
                 out_path = out / out_name
                 if ext in ("jpg", "jpeg"):
-                    cv2.imwrite(str(out_path), frame,
-                                [cv2.IMWRITE_JPEG_QUALITY, config.quality])
+                    imwrite_unicode(out_path, frame,
+                                    [cv2.IMWRITE_JPEG_QUALITY, config.quality], cv2_mod=cv2)
                 else:
-                    cv2.imwrite(str(out_path), frame)
+                    imwrite_unicode(out_path, frame, cv2_mod=cv2)
                 frame_paths.append(str(out_path))
 
                 i += 1

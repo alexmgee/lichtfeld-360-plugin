@@ -22,12 +22,27 @@ try:
 except ImportError:
     from lfs_plugins.scrub_fields import ScrubFieldController, ScrubFieldSpec
 
-from ..core.analyzer import VideoAnalyzer, VideoInfo
-from ..core.colmap_runner import MATCH_BUDGETS
+from ..core.analyzer import VideoAnalyzer
 from ..core.mask_diagnostics import (
     format_mask_diagnostics_overview,
     get_mask_diagnostics_summary,
     load_mask_diagnostics_document,
+)
+from ..core.run_spec import (
+    COLMAP_MAX_MATCHES_MAX,
+    COLMAP_MAX_MATCHES_MIN,
+    EXTRACT_FPS_MAX,
+    EXTRACT_FPS_MIN,
+    FEATURE_TYPES,
+    JPEG_QUALITY_MAX,
+    JPEG_QUALITY_MIN,
+    RunSpec,
+    SEQUENTIAL_OVERLAP_MAX,
+    SEQUENTIAL_OVERLAP_MIN,
+    SIFT_MAX_FEATURES_MAX,
+    SIFT_MAX_FEATURES_MIN,
+    SIFT_MAX_IMAGE_SIZE_MAX,
+    SIFT_MAX_IMAGE_SIZE_MIN,
 )
 from ..core.setup_checks import (
     MaskingSetupState, Sam3SetupReport, check_masking_setup, check_sam3_setup,
@@ -35,11 +50,10 @@ from ..core.setup_checks import (
     make_sam3_install_failure_report, verify_hf_token_detailed,
     set_local_checkpoint, clear_local_checkpoint,
 )
-from ..core.output_mode import OUTPUT_MODES, output_mode_index
-from ..core.presets import DEFAULT_PRESET, VIEW_PRESETS, resolve_view_preset_name
+from ..core.win_paths import resolve_ascii_rml_template
 
 if TYPE_CHECKING:
-    from ..core.pipeline import PipelineConfig, PipelineJob, PipelineResult
+    from ..core.pipeline import PipelineJob, PipelineResult
 
 logger = logging.getLogger(__name__)
 
@@ -163,26 +177,8 @@ _PANEL_HEIGHT_CONTENT = getattr(
 )
 
 # ---------------------------------------------------------------------------
-# Preset ordering — indices match the <select> in the RML
+# Panel-only constants (domain mode/preset tables live in core.run_spec)
 # ---------------------------------------------------------------------------
-
-PRESET_NAMES = [
-    "cubemap",
-    "low",
-    "medium",
-    "high",
-    "ultra",
-]
-
-PRESET_LABELS = [
-    "Cubemap (6 views)",
-    "Low (12 views)",
-    "Medium (16 views)",
-    "High (20 views)",
-    "Ultra (24 views)",
-]
-
-COLMAP_MATCHERS = ["sequential", "exhaustive"]
 
 # Bundled faiss-format vocab trees keyed by feature type
 _PLUGIN_DIR = Path(__file__).resolve().parent.parent
@@ -192,126 +188,26 @@ _VOCAB_TREE_BUNDLED = {
     "aliked_n32": _PLUGIN_DIR / "lib" / "vocab_tree_faiss_flickr100K_words64K_aliked_n32.bin",
 }
 
-# COLMAP 4.1 feature controls
-FEATURE_TYPES = ["sift", "aliked_n16rot", "aliked_n32"]
-MATCHER_TYPES = ["bruteforce", "lightglue"]
-MAPPERS = ["incremental", "global"]
-BA_SOLVERS = ["auto", "caspar", "ceres_gpu", "ceres"]
-MATCH_BUDGET_TIERS = ["fast", "balanced", "default", "high", "custom"]
-
-OUTPUT_SIZES = [960, 1280, 1536, 1920, 2400, 3072, 3840]
-
-# COLMAP / SIFT preset matrix exposed via the Output Quality panel.
-# Each entry maps (output_mode, preset_name) -> (max_features, max_image_size, max_matches).
-# Pinhole/ERP "High" bumps DSLR detail meaningfully; ERP High matches Fisheye
-# Normal because the extended Crop Size dropdown lets ERP render at native
-# fisheye-equivalent resolution. Fisheye baselines are anchored at the
-# integration-report-recommended 8192/3840 (this is the value that fixed the
-# Insta360 .insv alignment failure in commit 131808d).
-SIFT_PRESETS = ["normal", "high", "custom"]
-SIFT_PRESET_LABELS = ["Normal", "High", "Custom"]
-SIFT_NORMAL_IDX, SIFT_HIGH_IDX, SIFT_CUSTOM_IDX = 0, 1, 2
-SIFT_PRESET_MATRIX: dict[tuple[str, str], tuple[int, int, int]] = {
-    ("erp_native", "normal"): (8192, 3840, 32768),
-    ("erp_native", "high"):   (16384, 5760, 65536),
-    ("pinhole", "normal"): (2048, 1664, 32768),
-    ("pinhole", "high"):   (4096, 2432, 65536),
-    ("fisheye", "normal"):         (8192, 3840, 32768),
-    ("fisheye", "high"):           (16384, 3840, 65536),
-}
-
-# Default max_num_features per extractor type (from COLMAP docs).
-# Used by _set_feature_type_idx to reset max_features when switching extractors,
-# and by _set_sift_preset_idx / _resnap_sift_for_mode to cap values for non-SIFT.
-_FEATURE_MAX_DEFAULTS = {
-    "sift": 8192,
-    "aliked_n16rot": 2048,
-    "aliked_n32": 2048,
-}
-
-# OUTPUT_MODES is imported from core.output_mode (the single source of truth):
-# ("erp_native", "pinhole", "fisheye"). Labels stay local because the mapping
-# module is deliberately kept free of UI concerns.
-OUTPUT_MODE_LABELS = [
-    "ERP", "ERP (Pinhole)", "Fisheye",
-]
-ERP_NATIVE_OUTPUT_MODE_IDX = OUTPUT_MODES.index("erp_native")
-PINHOLE_OUTPUT_MODE_IDX = OUTPUT_MODES.index("pinhole")
-FISHEYE_OUTPUT_MODE_IDX = OUTPUT_MODES.index("fisheye")
-_FISHEYE_MODES = {FISHEYE_OUTPUT_MODE_IDX}
-
-# Processing axis: the collapsed Output Mode dropdown (Native / Pinhole),
-# orthogonal to projection ("erp" / "fisheye"). The derived output_mode is
-# output_mode_string(projection, processing).
-NATIVE_PROCESSING_IDX = 0
-PINHOLE_PROCESSING_IDX = 1
-
-FISHEYE_TRAINING_OUTPUTS = ["native", "pinhole", "both"]
-FISHEYE_TRAINING_OUTPUT_LABELS = [
-    "Native (fisheye)", "Pinhole", "Both",
-]
-
-# Image-folder training output (PipelineConfig.training_output). Serves BOTH
-# projections (ERP + fisheye), so the labels stay projection-neutral -- unlike
-# the video-only fisheye control above, which says "Native (fisheye)".
-IMAGE_TRAINING_OUTPUTS = ["native", "pinhole", "both"]
-IMAGE_TRAINING_OUTPUT_LABELS = ["Native", "Pinhole", "Both"]
-
-# Source modes for dual fisheye input (fisheye output mode only)
-SOURCE_MODES = ["container", "split", "image_folder"]
-SOURCE_MODE_LABELS = ["Single file", "Two files (split)"]
-
-# Camera families for split mode (auto-detected for container; manual for split)
-CAMERA_FAMILIES = ["dji_osmo360", "insta360"]
-CAMERA_FAMILY_LABELS = ["DJI Osmo 360", "Insta360"]
-
 # Scrub field specifications — keys MUST match the data-value attribute in the RML
 SCRUB_FIELD_SPECS = {
     "extract_fps_str": ScrubFieldSpec(
-        min_value=0.1, max_value=5.0, step=0.1, fmt="%.1f", data_type=float,
+        min_value=EXTRACT_FPS_MIN, max_value=EXTRACT_FPS_MAX, step=0.1, fmt="%.1f", data_type=float,
     ),
     "jpeg_quality_str": ScrubFieldSpec(
-        min_value=50.0, max_value=100.0, step=1.0, fmt="%d", data_type=int,
+        min_value=float(JPEG_QUALITY_MIN), max_value=float(JPEG_QUALITY_MAX), step=1.0, fmt="%d", data_type=int,
     ),
     "colmap_max_matches_str": ScrubFieldSpec(
-        min_value=1024.0, max_value=80000.0, step=128.0, fmt="%d", data_type=int,
+        min_value=float(COLMAP_MAX_MATCHES_MIN), max_value=float(COLMAP_MAX_MATCHES_MAX), step=128.0, fmt="%d", data_type=int,
     ),
     "sift_max_features_str": ScrubFieldSpec(
-        min_value=1024.0, max_value=32768.0, step=1024.0, fmt="%d", data_type=int,
+        min_value=float(SIFT_MAX_FEATURES_MIN), max_value=float(SIFT_MAX_FEATURES_MAX), step=1024.0, fmt="%d", data_type=int,
     ),
     "sift_max_image_size_str": ScrubFieldSpec(
-        min_value=1024.0, max_value=8192.0, step=128.0, fmt="%d", data_type=int,
+        min_value=float(SIFT_MAX_IMAGE_SIZE_MIN), max_value=float(SIFT_MAX_IMAGE_SIZE_MAX), step=128.0, fmt="%d", data_type=int,
     ),
     "sequential_overlap_str": ScrubFieldSpec(
-        min_value=2.0, max_value=20.0, step=1.0, fmt="%d", data_type=int,
+        min_value=float(SEQUENTIAL_OVERLAP_MIN), max_value=float(SEQUENTIAL_OVERLAP_MAX), step=1.0, fmt="%d", data_type=int,
     ),
-}
-
-# Extraction sharpness tiers
-# - None: no analysis, fixed-interval extraction
-# - Basic: ~10 candidates per interval, OpenCV scoring
-# - Better: score every frame with lighter analysis settings
-# - Best: score every frame with the most thorough analysis
-EXTRACT_SHARPNESS_PRESETS = [
-    {"label": "None",  "scale_width": 0,   "scene_threshold": 0.0},
-    {"label": "Basic", "scale_width": 640, "scene_threshold": 0.3},
-    {"label": "Better", "scale_width": 512, "scene_threshold": 0.3},
-    {"label": "Best",  "scale_width": 640, "scene_threshold": 0.3},
-]
-
-# Blur metric options
-BLUR_METRICS = [
-    {"label": "Tenengrad", "value": "tenengrad"},
-    {"label": "Laplacian", "value": "laplacian"},
-]
-
-# Human-readable coverage descriptions per preset
-COVERAGE_DESCRIPTIONS = {
-    "cubemap": "4 horizon, 1 top, 1 bottom",
-    "low": "12 Fibonacci-spiral views, poles to poles",
-    "medium": "8+8 two-ring layout at ±35°, no poles",
-    "high": "20 Fibonacci-spiral views, poles to poles",
-    "ultra": "24 Fibonacci-spiral views, poles to poles",
 }
 
 # ---------------------------------------------------------------------------
@@ -326,8 +222,11 @@ class Plugin360Panel(lf.ui.Panel):
     label = "360 Plugin"
     space = _PANEL_SPACE_MAIN
     order = 10100
-    template = str(Path(__file__).resolve().with_name("prep360_panel.rml"))
+    template = resolve_ascii_rml_template(
+        Path(__file__).resolve().with_name("prep360_panel.rml")
+    )
     height_mode = _PANEL_HEIGHT_CONTENT
+    update_policy = "interval"
     update_interval_ms = 100
 
     def __init__(self):
@@ -340,19 +239,10 @@ class Plugin360Panel(lf.ui.Panel):
         # Section collapse state (all start expanded)
         self._collapsed: set[str] = set()
 
-        # Video state
-        self._video_loaded: bool = False
-        self._video_path: str = ""
-        self._video_info: Optional[VideoInfo] = None
-        self._video_info_text: str = ""
+        # Run specification (single source of truth for source, mode, presets, validation)
+        self._spec = RunSpec()
 
-        # Extraction
-        self._extract_fps: float = 1.0
-        self._extract_sharpness_idx: int = 1  # default: Basic
-        self._blur_metric_idx: int = 0        # default: Tenengrad
-        self._extract_all_frames: bool = False
-
-        # Masking
+        # Masking setup / installer UI state (separate from run configuration)
         self._setup_state: MaskingSetupState = MaskingSetupState()
         self._sam3_setup_report: Sam3SetupReport = Sam3SetupReport(
             token_status="unknown",
@@ -363,11 +253,6 @@ class Plugin360Panel(lf.ui.Panel):
             message="Checking local SAM 3 setup...",
             next_action="",
         )
-        self._masking_method_idx: int = 1  # SAM 3 only in the UI
-        self._masking_available: bool = False
-        self._enable_masking: bool = False
-        self._enable_diagnostics: bool = False
-        self._mask_prompts_str: str = "person"
         self._hf_token_input: str = ""
         self._hf_verify_text: str = self._sam3_setup_report.message
         self._hf_verify_ok: bool = False
@@ -389,81 +274,6 @@ class Plugin360Panel(lf.ui.Panel):
         self._sam3_notice_text: str = ""
         self._sam3_hf_help_key: str = ""
         self._sam3_local_reject: str = ""
-
-        # Reframe
-        self._preset_idx: int = PRESET_NAMES.index(DEFAULT_PRESET)
-        self._output_size_idx: int = 3  # index into OUTPUT_SIZES, default 1920
-        self._output_size: int = OUTPUT_SIZES[3]
-        self._jpeg_quality: int = 97
-        self._colmap_matcher_idx: int = 1  # default: exhaustive
-        self._match_budget_idx: int = 2  # default
-        self._colmap_max_num_matches: int = MATCH_BUDGETS["default"]
-
-        # SIFT controls (Output Quality section). Default tracks the
-        # current Output Mode via SIFT_PRESET_MATRIX; preset Normal at init
-        # since output_mode_idx defaults to 0 (Pinhole) below.
-        # _sift_last_non_custom_preset_idx is the Normal/High target the Reset
-        # button restores to when preset has been auto-flipped to Custom by a
-        # slider drag. Preserved across mode switches.
-        self._sift_preset_idx: int = SIFT_NORMAL_IDX
-        self._sift_last_non_custom_preset_idx: int = SIFT_NORMAL_IDX
-        self._sift_advanced_expanded: bool = False
-        self._sift_max_features: int = SIFT_PRESET_MATRIX[("pinhole", "normal")][0]
-        self._sift_max_image_size: int = SIFT_PRESET_MATRIX[("pinhole", "normal")][1]
-
-        # Output — two orthogonal axes. _output_mode_idx is a derived,
-        # read-only property computed from these (see below).
-        self._projection: str = "erp"  # "erp" | "fisheye"
-        # Projection-first input menu (Plan 03 / Option B): False = Initial
-        # state ([Equirectangular]/[Fisheye] buttons); True = that projection's
-        # source menu. Gates ONLY the input-menu markup — _projection stays
-        # non-null ("provisional ERP" in Initial) so the ~24 read sites and the
-        # derived _output_mode_idx keep working unchanged (plan D1).
-        self._projection_chosen: bool = False
-        self._fisheye_single_lens: bool = False
-        self._processing_idx: int = PINHOLE_PROCESSING_IDX  # default: ERP (Pinhole)
-        self._output_path: str = ""
-
-        # Dual fisheye state (only relevant when output_mode == "fisheye")
-        # Auto-detected camera family from .osv/.insv extension when in container
-        # mode; user-selected via dropdown in split mode.
-        self._source_mode_idx: int = 0  # 0=container, 1=split, 2=image_folder
-        self._camera_family_idx: int = 0  # 0=dji_osmo360, 1=insta360
-        self._camera_family_detected: Optional[str] = None  # set by detect_input_type()
-        self._front_video_path: str = ""
-        self._back_video_path: str = ""
-        self._keep_streams: bool = False
-        self._keep_extracted_data: bool = True  # keep frames & masks by default
-        self._keep_source_images: bool = True  # never delete a user's image folder unless asked
-        self._fisheye_training_output_idx: int = 0  # native by default
-        self._training_output_idx: int = 0  # image-folder: native by default
-        self._fisheye_circle_margin: float = 6.0
-
-        # Image-folder input state (source_mode_idx == 2). Projection reuses
-        # the canonical self._projection (AR-2 — no separate projection field).
-        self._image_dir: str = ""        # ERP: folder of equirectangular frames
-        self._fisheye_dir: str = ""      # one-folder fisheye (front_/back_ files)
-        self._front_dir: str = ""        # two-folder fisheye: front lens frames
-        self._back_dir: str = ""         # two-folder fisheye: back lens frames
-        # Two orthogonal questions, mirroring the two UI rows: how many lenses,
-        # and (for dual) where the files live. Keeping them separate means the
-        # structure choice survives a trip through Single lens and back.
-        self._fisheye_lenses: str = "single"      # "single" | "dual" -- Single is
-        # the starting state: it is the simpler case and needs no second control,
-        # so the panel opens with the Structure row hidden.
-        self._fisheye_folder_mode: str = "one"    # "one" | "two" (dual only)
-        self._mask_source: str = "generate"     # "generate" | "preexisting" | "none"
-        self._preexisting_mask_dir: str = ""
-
-        # COLMAP 4.1 controls
-        self._feature_type_idx: int = 0   # SIFT
-        self._matcher_type_idx: int = 0   # Bruteforce
-        self._mapper_idx: int = 0         # Incremental
-        self._ba_solver_idx: int = 0      # Auto (hybrid)
-        self._loop_closure_enabled: bool = False
-        self._sequential_overlap: int = 10
-        self._guided_matching_enabled: bool = False
-        self._sift_affine_dsp_enabled: bool = False
 
         # Processing state
         self._is_processing: bool = False
@@ -487,6 +297,7 @@ class Plugin360Panel(lf.ui.Panel):
         self._job: Optional[PipelineJob] = None
         self._pending_result: Optional[PipelineResult] = None
         self._pending_lock = threading.Lock()
+        self._ui_update_scheduled: bool = False
         self._setup_probe_started: bool = False
         self._setup_probe_pending: Optional[
             tuple[MaskingSetupState, Sam3SetupReport, bool]
@@ -516,18 +327,18 @@ class Plugin360Panel(lf.ui.Panel):
             return
 
         # -- Video state --
-        model.bind_func("show_no_video", lambda: not self._video_loaded)
-        model.bind_func("show_video_loaded", lambda: self._video_loaded)
-        model.bind_func("video_info_text", lambda: self._video_info_text)
-        model.bind_func("video_path_text", lambda: self._video_path or "No file selected")
+        model.bind_func("show_no_video", lambda: not self._spec.video_loaded)
+        model.bind_func("show_video_loaded", lambda: self._spec.video_loaded)
+        model.bind_func("video_info_text", lambda: self._spec.video_info_text)
+        model.bind_func("video_path_text", lambda: self._spec.video_path or "No file selected")
 
         # -- Extraction (range sliders need two-way bindings for data-value) --
-        model.bind("extract_fps_str", lambda: f"{self._extract_fps:.1f}", self._set_extract_fps)
-        model.bind("extract_sharpness_idx", lambda: str(self._extract_sharpness_idx), self._set_extract_sharpness)
-        model.bind("blur_metric_idx", lambda: str(self._blur_metric_idx), self._set_blur_metric)
-        model.bind("extract_all_frames", lambda: self._extract_all_frames, self._set_extract_all_frames)
-        model.bind_func("extract_controls_disabled", lambda: self._extract_all_frames)
-        model.bind_func("est_frames_text", self._get_est_frames_text)
+        model.bind("extract_fps_str", lambda: f"{self._spec.extract_fps:.1f}", self._set_extract_fps)
+        model.bind("extract_sharpness_idx", lambda: str(self._spec.extract_sharpness_idx), self._set_extract_sharpness)
+        model.bind("blur_metric_idx", lambda: str(self._spec.blur_metric_idx), self._set_blur_metric)
+        model.bind("extract_all_frames", lambda: self._spec.extract_all_frames, self._set_extract_all_frames)
+        model.bind_func("extract_controls_disabled", lambda: self._spec.extract_all_frames)
+        model.bind_func("est_frames_text", lambda: self._spec.est_frames_text)
         model.bind_func("gpu_indicator_text", self._get_gpu_indicator_text)
 
         # -- GPU extraction opt-in row --
@@ -542,16 +353,16 @@ class Plugin360Panel(lf.ui.Panel):
         model.bind_func("show_gpu_copy_details", self._show_gpu_copy_details)
 
         # -- Masking --
-        model.bind("enable_masking", lambda: self._enable_masking, self._set_enable_masking)
-        model.bind("mask_prompts_str", lambda: self._mask_prompts_str, self._set_mask_prompts)
+        model.bind("enable_masking", lambda: self._spec.enable_masking, self._set_enable_masking)
+        model.bind("mask_prompts_str", lambda: self._spec.mask_prompts_str, self._set_mask_prompts)
         model.bind("hf_token_input", lambda: self._hf_token_input, self._set_hf_token_input)
         model.bind_func("hf_verify_text", lambda: self._hf_verify_text)
-        model.bind_func("masking_available", lambda: self._masking_available)
+        model.bind_func("masking_available", lambda: self._spec.masking_available)
         # SAM 3 conditional states
         model.bind_func(
             "show_masking_sam3_setup",
             lambda: not self._setup_state.sam3_ready
-            and not (self._source_mode_idx == 2 and self._mask_source != "generate"),
+            and not (self._spec.is_image_folder and self._spec.mask_source != "generate"),
         )
         model.bind_func("show_masking_sam3_ready", lambda: self._setup_state.sam3_ready)
         model.bind_func("sam3_intro_text", self._get_sam3_intro_text)
@@ -616,273 +427,150 @@ class Plugin360Panel(lf.ui.Panel):
         model.bind_func("install_busy", lambda: self._install_busy)
 
         # -- Reframe --
-        model.bind("preset_idx", lambda: str(self._preset_idx), self._set_preset)
-        # User-selectable preset dropdown only applies to Pinhole mode.
-        # Fisheye mode forces OPENCV_FISHEYE PER_FOLDER (no view rig).
-        model.bind_func("show_preset_select", lambda: self._output_mode_idx == PINHOLE_OUTPUT_MODE_IDX)
-        model.bind_func("show_fisheye_preset", lambda: self._output_mode_idx == FISHEYE_OUTPUT_MODE_IDX)  # native fisheye only
-        model.bind_func("fisheye_preset_text", self._get_fisheye_preset_text)
-        model.bind_func("coverage_text", self._get_coverage_text)
-        model.bind_func("total_output_text", self._get_total_output_text)
-        model.bind("output_size_idx", lambda: str(self._output_size_idx), self._set_output_size_idx)
-        model.bind("jpeg_quality_str", lambda: str(self._jpeg_quality), self._set_jpeg_quality)
-        model.bind("colmap_matcher_idx", lambda: str(self._colmap_matcher_idx), self._set_colmap_matcher)
-        model.bind("match_budget_idx", lambda: str(self._match_budget_idx), self._set_match_budget_idx)
-        model.bind("colmap_max_matches_str", lambda: str(self._colmap_max_num_matches), self._set_colmap_max_matches)
-        model.bind_func("match_budget_text", self._get_match_budget_text)
+        model.bind("preset_idx", lambda: str(self._spec.preset_idx), self._set_preset)
+        model.bind_func("show_preset_select", lambda: self._spec.show_preset_select)
+        model.bind_func("show_fisheye_preset", lambda: self._spec.show_fisheye_preset)
+        model.bind_func("fisheye_preset_text", lambda: self._spec.fisheye_preset_text)
+        model.bind_func("coverage_text", lambda: self._spec.coverage_text)
+        model.bind_func("total_output_text", lambda: self._spec.total_output_text)
+        model.bind("output_size_idx", lambda: str(self._spec.output_size_idx), self._set_output_size_idx)
+        model.bind("jpeg_quality_str", lambda: str(self._spec.jpeg_quality), self._set_jpeg_quality)
+        model.bind("colmap_matcher_idx", lambda: str(self._spec.colmap_matcher_idx), self._set_colmap_matcher)
+        model.bind("match_budget_idx", lambda: str(self._spec.match_budget_idx), self._set_match_budget_idx)
+        model.bind("colmap_max_matches_str", lambda: str(self._spec.colmap_max_num_matches), self._set_colmap_max_matches)
+        model.bind_func("match_budget_text", lambda: self._spec.match_budget_text)
 
         # Loop closure detection
-        model.bind("loop_closure_enabled", lambda: self._loop_closure_enabled, self._set_loop_closure)
-        model.bind_func("show_loop_closure_tree", lambda: self._loop_closure_enabled)
-        # ERP (Pinhole) hardcodes loop_detection=False (rig-constrained
-        # sequential pairs suffice — pipeline.py); grey the checkbox out there
-        # so it doesn't accept a setting the solve ignores. All other modes
-        # (ERP Native, both fisheye paths) forward the value.
-        model.bind_func("loop_closure_disabled",
-                        lambda: self._output_mode_idx == PINHOLE_OUTPUT_MODE_IDX)
+        model.bind("loop_closure_enabled", lambda: self._spec.loop_closure_enabled, self._set_loop_closure)
+        model.bind_func("show_loop_closure_tree", lambda: self._spec.loop_closure_enabled)
+        model.bind_func("loop_closure_disabled", lambda: self._spec.loop_closure_disabled)
         model.bind_func("vocab_tree_status", self._get_vocab_tree_status)
 
         # Advanced quality toggles (default off)
-        model.bind("guided_matching_enabled", lambda: self._guided_matching_enabled, self._set_guided_matching)
-        model.bind("sift_affine_dsp_enabled", lambda: self._sift_affine_dsp_enabled, self._set_sift_affine_dsp)
+        model.bind("guided_matching_enabled", lambda: self._spec.guided_matching_enabled, self._set_guided_matching)
+        model.bind("sift_affine_dsp_enabled", lambda: self._spec.sift_affine_dsp_enabled, self._set_sift_affine_dsp)
+
+        # Dual-fisheye rig constraint & 3D180 stereo controls (issues #12, #18)
+        model.bind(
+            "dual_fisheye_layout_idx",
+            lambda: str(self._spec.dual_fisheye_layout_idx),
+            self._set_dual_fisheye_layout_idx,
+        )
+        model.bind(
+            "dual_fisheye_rig_enabled",
+            lambda: self._spec.dual_fisheye_rig_enabled,
+            self._set_dual_fisheye_rig,
+        )
+        model.bind(
+            "dual_fisheye_baseline_mm_str",
+            lambda: f"{self._spec.dual_fisheye_baseline_mm:.0f}",
+            self._set_dual_fisheye_baseline_mm,
+        )
+        model.bind_func("show_dual_fisheye_rig", lambda: self._spec.show_dual_fisheye_rig)
+        model.bind_func("show_dual_fisheye_rig_baseline", lambda: self._spec.show_dual_fisheye_rig_baseline)
+
+        # Embedded GPS priors (issue #7)
+        model.bind("use_gps_enabled", lambda: self._spec.use_gps_enabled, self._set_use_gps)
+        model.bind(
+            "gps_max_distance_str",
+            lambda: f"{self._spec.gps_max_distance_m:.0f}",
+            self._set_gps_max_distance_m,
+        )
+        model.bind_func("show_gps_options", lambda: self._spec.show_gps_options)
+        model.bind_func("gps_file_text", lambda: self._spec.gps_file_text)
 
         # COLMAP 4.1 controls
-        model.bind("feature_type_idx", lambda: str(self._feature_type_idx), self._set_feature_type_idx)
-        model.bind("matcher_type_idx", lambda: str(self._matcher_type_idx), self._set_matcher_type_idx)
-        model.bind("mapper_idx", lambda: str(self._mapper_idx), self._set_mapper_idx)
-        model.bind("ba_solver_idx", lambda: str(self._ba_solver_idx), self._set_ba_solver_idx)
+        model.bind("feature_type_idx", lambda: str(self._spec.feature_type_idx), self._set_feature_type_idx)
+        model.bind("matcher_type_idx", lambda: str(self._spec.matcher_type_idx), self._set_matcher_type_idx)
+        model.bind("mapper_idx", lambda: str(self._spec.mapper_idx), self._set_mapper_idx)
+        model.bind("ba_solver_idx", lambda: str(self._spec.ba_solver_idx), self._set_ba_solver_idx)
         model.bind_func("show_ba_solver_note", lambda: True)
-        model.bind_func("ba_solver_note", self._get_ba_solver_note)
-        model.bind_func("mapper_note", self._get_mapper_note)
-        model.bind_func("show_mapper_note", lambda: bool(self._get_mapper_note()))
-        # ERP-native is spherical (EQUIRECTANGULAR); GLOMAP is upstream-wired
-        # for perspective cameras only, so the mapper is always Incremental
-        # there. Hide the choice rather than offer an option the pipeline
-        # ignores.
-        model.bind_func(
-            "show_mapper_select",
-            lambda: self._output_mode_idx != ERP_NATIVE_OUTPUT_MODE_IDX,
-        )
+        model.bind_func("ba_solver_note", lambda: self._spec.ba_solver_note)
+        model.bind_func("mapper_note", lambda: self._spec.mapper_note)
+        model.bind_func("show_mapper_note", lambda: bool(self._spec.mapper_note))
+        model.bind_func("show_mapper_select", lambda: self._spec.show_mapper_select)
 
         # Sequential overlap (visible when Matcher = Sequential)
-        model.bind("sequential_overlap_str", lambda: str(self._sequential_overlap), self._set_sequential_overlap)
-        model.bind_func("show_sequential_overlap", lambda: self._colmap_matcher_idx == 0)
+        model.bind("sequential_overlap_str", lambda: str(self._spec.sequential_overlap), self._set_sequential_overlap)
+        model.bind_func("show_sequential_overlap", lambda: self._spec.show_sequential_overlap)
 
         # Fisheye circle margin (visible when fisheye + masking enabled)
-        model.bind("fisheye_circle_margin_str", lambda: f"{self._fisheye_circle_margin:.0f}", self._set_fisheye_circle_margin)
-        model.bind_func("show_fisheye_circle_margin", lambda: self._output_mode_idx in _FISHEYE_MODES and self._enable_masking)
+        model.bind("fisheye_circle_margin_str", lambda: f"{self._spec.fisheye_circle_margin:.0f}", self._set_fisheye_circle_margin)
+        model.bind_func("show_fisheye_circle_margin", lambda: self._spec.show_fisheye_circle_margin)
 
         # SIFT controls (COLMAP Preset dropdown + Advanced disclosure)
-        model.bind("sift_preset_idx", lambda: str(self._sift_preset_idx), self._set_sift_preset_idx)
-        model.bind("sift_max_features_str", lambda: str(self._sift_max_features), self._set_sift_max_features)
-        model.bind("sift_max_image_size_str", lambda: str(self._sift_max_image_size), self._set_sift_max_image_size)
-        model.bind_func("show_sift_advanced", lambda: self._sift_advanced_expanded)
-        model.bind_func("show_sift_reset", self._show_sift_reset)
-        model.bind_func("sift_preset_label", self._get_sift_preset_reset_label)
-        model.bind_func("sift_advanced_arrow", lambda: "▼" if self._sift_advanced_expanded else "▶")
+        model.bind("sift_preset_idx", lambda: str(self._spec.sift_preset_idx), self._set_sift_preset_idx)
+        model.bind("sift_max_features_str", lambda: str(self._spec.sift_max_features), self._set_sift_max_features)
+        model.bind("sift_max_image_size_str", lambda: str(self._spec.sift_max_image_size), self._set_sift_max_image_size)
+        model.bind_func("show_sift_advanced", lambda: self._spec.sift_advanced_expanded)
+        model.bind_func("show_sift_reset", lambda: self._spec.show_sift_reset)
+        model.bind_func("sift_preset_label", lambda: self._spec.sift_preset_reset_label)
+        model.bind_func("sift_advanced_arrow", lambda: "▼" if self._spec.sift_advanced_expanded else "▶")
 
         # -- Output --
-        # The Output Mode dropdown is now the 2-option processing axis
-        # (Native / Pinhole); projection is orthogonal and auto-detected.
-        model.bind("processing_idx", lambda: str(self._processing_idx), self._set_processing_idx)
-        # Fisheye has no Native/Pinhole processing axis (its output is chosen by
-        # the Training output selector), so hide the Output Mode dropdown for it.
-        model.bind_func("show_processing_dropdown", lambda: self._projection != "fisheye")
-        model.bind(
-            "fisheye_training_output_idx",
-            lambda: str(self._fisheye_training_output_idx),
-            self._set_fisheye_training_output,
-        )
-        model.bind(
-            "training_output_idx",
-            lambda: str(self._training_output_idx),
-            self._set_training_output,
-        )
-        model.bind_func(
-            # training_output (native|pinhole|both) applies to image-folder
-            # Native on BOTH projections, and to video ERP Native (the video
-            # fisheye path keeps its own fisheye_training_output control).
-            "show_image_training_output",
-            lambda: (
-                (self._source_mode_idx == 2
-                 and self._processing_idx == NATIVE_PROCESSING_IDX)
-                or (self._source_mode_idx != 2
-                    and self._output_mode_idx == ERP_NATIVE_OUTPUT_MODE_IDX)
-            ),
-        )
-        model.bind_func(
-            # Video fisheye keeps its own field (fisheye_training_output).
-            # EXCLUDE image-folder here: otherwise an image-folder fisheye run
-            # would show two dropdowns bound to different config fields.
-            "show_fisheye_training_output",
-            lambda: (self._output_mode_idx == FISHEYE_OUTPUT_MODE_IDX
-                     and self._source_mode_idx != 2),
-        )
-        model.bind_func(
-            "show_output_mode_note",
-            lambda: self._output_mode_idx in (
-                ERP_NATIVE_OUTPUT_MODE_IDX,
-                FISHEYE_OUTPUT_MODE_IDX,
-            ),
-        )
-        model.bind_func(
-            "show_crop_size",
-            lambda: self._output_mode_idx not in {
-                ERP_NATIVE_OUTPUT_MODE_IDX,
-                FISHEYE_OUTPUT_MODE_IDX,
-            },
-        )
+        model.bind("processing_idx", lambda: str(self._spec.processing_idx), self._set_processing_idx)
+        model.bind_func("show_processing_dropdown", lambda: self._spec.show_processing_dropdown)
+        model.bind("training_output_idx", lambda: str(self._spec.training_output_idx), self._set_training_output)
+        model.bind_func("show_training_output", lambda: self._spec.show_training_output)
+        model.bind_func("show_output_mode_note", lambda: self._spec.show_output_mode_note)
+        model.bind_func("show_crop_size", lambda: self._spec.show_crop_size)
 
-        # ── Fisheye-specific bindings ──
-        # Split mode is determined by direct user choice (the "Front + Back"
-        # button on the empty state) rather than nested under Output Mode.
-        # output_mode_idx still flips to Fisheye automatically when split is
-        # active or when the user loads a .osv/.insv container.
-        is_fisheye = lambda: self._output_mode_idx in _FISHEYE_MODES
-        is_split = lambda: self._source_mode_idx == 1
-        is_image_folder = lambda: self._source_mode_idx == 2
-        is_fisheye_container = lambda: is_fisheye() and not is_split() and not is_image_folder()
-
-        # Projection-first input menu (Plan 03 / Option B). Initial shows the
-        # two projection buttons; after a choice the source menu renders, and
-        # once a source is active (video loaded / split / image folder) the
-        # source buttons yield to that source's block. "‹ Back to projection"
-        # is the single reset affordance (plan D3a).
-        empty_state = lambda: not self._video_loaded and not is_split() and not is_image_folder()
-        model.bind_func("show_projection_choice", lambda: not self._projection_chosen)
-        model.bind_func("show_source_menu", lambda: self._projection_chosen)
-        model.bind_func("show_source_buttons", empty_state)
-        model.bind_func("show_erp_sources", lambda: self._projection == "erp")
-        model.bind_func("show_fisheye_sources", lambda: self._projection == "fisheye")
+        # ── Source & projection bindings ──
+        model.bind_func("show_projection_choice", lambda: self._spec.show_projection_choice)
+        model.bind_func("show_source_menu", lambda: self._spec.show_source_menu)
+        model.bind_func("show_source_buttons", lambda: self._spec.show_source_buttons)
+        model.bind_func("show_erp_sources", lambda: self._spec.show_erp_sources)
+        model.bind_func("show_fisheye_sources", lambda: self._spec.show_fisheye_sources)
         model.bind_event("select_projection_erp", self._on_select_projection_erp)
         model.bind_event("select_projection_fisheye", self._on_select_projection_fisheye)
         model.bind_event("back_to_projection", self._on_back_to_projection)
-        model.bind_func("show_image_folder_mode", is_image_folder)
-        # Single-file picker visible when video loaded (regular flow) or
-        # when nothing loaded and not in split mode (so the "Select 360°
-        # Video" half of the empty state still works).
-        model.bind_func("show_split_pickers", is_split)
-        model.bind_func("show_single_picker", lambda: not is_split() and not is_image_folder())
-        model.bind_func("show_camera_family_select", is_split)
-        model.bind_func("show_camera_family_detected", lambda: is_fisheye_container() and self._camera_family_detected is not None)
-        model.bind_func("show_keep_streams", is_fisheye_container)
-        model.bind("camera_family_idx", lambda: str(self._camera_family_idx), self._set_camera_family)
-        model.bind("front_video_path", lambda: self._front_video_path or "(not set)", self._set_front_video_path_noop)
-        model.bind("back_video_path", lambda: self._back_video_path or "(not set)", self._set_back_video_path_noop)
-        model.bind_func("front_video_path_text", lambda: self._front_video_path or "(not set)")
-        model.bind_func("back_video_path_text", lambda: self._back_video_path or "(not set)")
-        model.bind_func("camera_family_detected_text", self._get_camera_family_detected_text)
-        model.bind("keep_streams", lambda: self._keep_streams, self._set_keep_streams)
-        model.bind("keep_extracted_data", lambda: self._keep_extracted_data, self._set_keep_extracted_data)
-        # "Keep source images" — the Native/Both image-folder tracks consume the
-        # user's source folder once its frames live in the kept dataset: fisheye
-        # copies then deletes it, ERP Native moves the frames out and rmdirs it.
-        # Either way the folder is gone, which is wrong when it is itself a
-        # dataset the user keeps, so consuming it is opt-in. Shown only where it
-        # can actually fire — NOT for direct Pinhole (reframes, reads only), the
-        # Pinhole training track (solves in a temp, source untouched), or Single
-        # lens (always copies).
-        model.bind("keep_source_images",
-                   lambda: self._keep_source_images, self._set_keep_source_images)
-        model.bind_func(
-            "show_keep_source_images",
-            lambda: (
-                self._source_mode_idx == 2
-                and (
-                    (self._projection == "fisheye"
-                     and self._fisheye_lenses == "dual"
-                     and self._get_fisheye_training_output() in ("native", "both"))
-                    or (self._projection == "erp"
-                        and self._get_output_mode() == "erp_native"
-                        and self._get_training_output() in ("native", "both"))
-                )
-            ),
-        )
-        # "Keep frames & masks" — retain the extracted source frames + masks as
-        # <output>/images + <output>/masks deliverables next to the pinhole
-        # dataset. Shown for the VIDEO runs that produce a pinhole dataset with
-        # otherwise-discarded source frames: ERP (Pinhole), native Fisheye with
-        # Training output = Pinhole, and ERP (Native) with Training output =
-        # Pinhole. Image folders read the user's own frames in place, so there
-        # is nothing to discard there.
-        model.bind_func(
-            "show_keep_extracted_data",
-            lambda: (
-                self._source_mode_idx != 2
-                and (
-                    self._output_mode_idx == PINHOLE_OUTPUT_MODE_IDX
-                    or (
-                        self._output_mode_idx == FISHEYE_OUTPUT_MODE_IDX
-                        and self._get_fisheye_training_output() == "pinhole"
-                    )
-                    or (
-                        self._output_mode_idx == ERP_NATIVE_OUTPUT_MODE_IDX
-                        and self._get_training_output() == "pinhole"
-                    )
-                )
-            ),
-        )
+        model.bind_func("show_image_folder_mode", lambda: self._spec.is_image_folder)
+        model.bind_func("show_split_pickers", lambda: self._spec.show_split_pickers)
+        model.bind_func("show_single_picker", lambda: self._spec.show_single_picker)
+        model.bind_func("show_camera_family_select", lambda: self._spec.show_camera_family_select)
+        model.bind_func("show_camera_family_detected", lambda: self._spec.show_camera_family_detected)
+        model.bind_func("show_keep_streams", lambda: self._spec.show_keep_streams)
+        model.bind("camera_family_idx", lambda: str(self._spec.camera_family_idx), self._set_camera_family)
+        model.bind("front_video_path", lambda: self._spec.front_video_path or "(not set)", self._set_front_video_path_noop)
+        model.bind("back_video_path", lambda: self._spec.back_video_path or "(not set)", self._set_back_video_path_noop)
+        model.bind_func("front_video_path_text", lambda: self._spec.front_video_path or "(not set)")
+        model.bind_func("back_video_path_text", lambda: self._spec.back_video_path or "(not set)")
+        model.bind_func("camera_family_detected_text", lambda: self._spec.camera_family_detected_text)
+        model.bind("keep_streams", lambda: self._spec.keep_streams, self._set_keep_streams)
+        model.bind("keep_extracted_data", lambda: self._spec.keep_extracted_data, self._set_keep_extracted_data)
+        model.bind("keep_source_images", lambda: self._spec.keep_source_images, self._set_keep_source_images)
+        model.bind_func("show_keep_source_images", lambda: self._spec.show_keep_source_images)
+        model.bind_func("show_keep_extracted_data", lambda: self._spec.show_keep_extracted_data)
         model.bind_event("select_front_video", self._on_select_front_video)
         model.bind_event("select_back_video", self._on_select_back_video)
         model.bind_event("clear_front_video", self._on_clear_front_video)
         model.bind_event("clear_back_video", self._on_clear_back_video)
         model.bind_event("enter_split_mode", self._on_enter_split_mode)
-        # ── Image-folder input mode (source_mode_idx == 2) ──
+        # ── Image-folder input mode ──
         model.bind_event("enter_image_folder_mode", self._on_enter_image_folder_mode)
-        # R1: Folders is an inline two-way control rather than a dropdown (the
-        # dropdown overlapped its neighbouring row). Same _fisheye_folder_mode
-        # state; the active button is driven by data-class-is-active.
-        model.bind_func("lenses_is_dual",
-                        lambda: self._fisheye_lenses == "dual")
-        model.bind_func("lenses_is_single",
-                        lambda: self._fisheye_lenses == "single")
+        model.bind_func("lenses_is_dual", lambda: self._spec.fisheye_lenses == "dual")
+        model.bind_func("lenses_is_single", lambda: self._spec.fisheye_lenses == "single")
         model.bind_event("set_lenses_dual", self._on_set_lenses_dual)
         model.bind_event("set_lenses_single", self._on_set_lenses_single)
-        model.bind_func("folder_mode_is_one",
-                        lambda: self._fisheye_folder_mode == "one")
-        model.bind_func("folder_mode_is_two",
-                        lambda: self._fisheye_folder_mode == "two")
+        model.bind_func("folder_mode_is_one", lambda: self._spec.fisheye_folder_mode == "one")
+        model.bind_func("folder_mode_is_two", lambda: self._spec.fisheye_folder_mode == "two")
         model.bind_event("set_folder_mode_one", self._on_set_folder_mode_one)
         model.bind_event("set_folder_mode_two", self._on_set_folder_mode_two)
-        # The Structure row asks where the files live -- only meaningful when
-        # there are two lenses to lay out.
-        model.bind_func("show_fisheye_structure",
-                        lambda: is_image_folder() and self._projection == "fisheye"
-                        and self._fisheye_lenses == "dual")
-        model.bind("mask_source_idx",
-                   lambda: str(("generate", "preexisting", "none").index(self._mask_source)),
-                   self._set_mask_source)
-        model.bind_func("show_image_erp_picker",
-                        lambda: is_image_folder() and self._projection == "erp")
-        model.bind_func("show_image_fisheye_controls",
-                        lambda: is_image_folder() and self._projection == "fisheye")
-        model.bind_func("show_image_fisheye_one",
-                        lambda: is_image_folder() and self._projection == "fisheye"
-                        and self._fisheye_lenses == "dual"
-                        and self._fisheye_folder_mode == "one")
-        model.bind_func("show_image_fisheye_two",
-                        lambda: is_image_folder() and self._projection == "fisheye"
-                        and self._fisheye_lenses == "dual"
-                        and self._fisheye_folder_mode == "two")
-        # Single lens reuses the same _fisheye_dir picker as One folder, but with
-        # its own label + helper text (no front_/back_ pairing to explain).
-        model.bind_func("show_image_fisheye_single",
-                        lambda: is_image_folder() and self._projection == "fisheye"
-                        and self._fisheye_lenses == "single")
-        # Pre-existing masks are available for every image-folder projection and
-        # Output Mode; only the expected folder LAYOUT differs (see
-        # _preexisting_mask_layout_hint).
-        model.bind_func("show_preexisting_mask_option", is_image_folder)
-        model.bind_func("show_preexisting_mask_picker",
-                        lambda: is_image_folder() and self._mask_source == "preexisting")
-        model.bind_func("preexisting_mask_layout_hint",
-                        self._preexisting_mask_layout_hint)
-        model.bind_func("image_dir_text", lambda: self._image_dir or "(not set)")
-        model.bind_func("fisheye_dir_text", lambda: self._fisheye_dir or "(not set)")
-        model.bind_func("front_dir_text", lambda: self._front_dir or "(not set)")
-        model.bind_func("back_dir_text", lambda: self._back_dir or "(not set)")
-        model.bind_func("preexisting_mask_dir_text",
-                        lambda: self._preexisting_mask_dir or "(not set)")
+        model.bind_func("show_fisheye_structure", lambda: self._spec.show_fisheye_structure)
+        model.bind("mask_source_idx", lambda: str(self._spec.mask_source_idx), self._set_mask_source)
+        model.bind_func("show_image_erp_picker", lambda: self._spec.show_image_erp_picker)
+        model.bind_func("show_image_fisheye_controls", lambda: self._spec.show_image_fisheye_controls)
+        model.bind_func("show_image_fisheye_one", lambda: self._spec.show_image_fisheye_one)
+        model.bind_func("show_image_fisheye_two", lambda: self._spec.show_image_fisheye_two)
+        model.bind_func("show_image_fisheye_single", lambda: self._spec.show_image_fisheye_single)
+        model.bind_func("show_preexisting_mask_option", lambda: self._spec.is_image_folder)
+        model.bind_func("show_preexisting_mask_picker", lambda: self._spec.show_preexisting_mask_picker)
+        model.bind_func("preexisting_mask_layout_hint", lambda: self._spec.preexisting_mask_layout_hint)
+        model.bind_func("image_dir_text", lambda: self._spec.image_dir or "(not set)")
+        model.bind_func("fisheye_dir_text", lambda: self._spec.fisheye_dir or "(not set)")
+        model.bind_func("front_dir_text", lambda: self._spec.front_dir or "(not set)")
+        model.bind_func("back_dir_text", lambda: self._spec.back_dir or "(not set)")
+        model.bind_func("preexisting_mask_dir_text", lambda: self._spec.preexisting_mask_dir or "(not set)")
         model.bind_event("select_image_dir", self._on_select_image_dir)
         model.bind_event("clear_image_dir", self._on_clear_image_dir)
         model.bind_event("select_fisheye_dir", self._on_select_fisheye_dir)
@@ -895,9 +583,9 @@ class Plugin360Panel(lf.ui.Panel):
         model.bind_event("clear_preexisting_mask_dir", self._on_clear_preexisting_mask_dir)
         model.bind_event("toggle_sift_advanced", self._on_toggle_sift_advanced)
         model.bind_event("reset_sift_to_preset", self._on_reset_sift_to_preset)
-        model.bind_func("output_mode_note", self._get_output_mode_note)
-        model.bind_func("output_path_display", lambda: self._output_path or "(not set)")
-        model.bind_func("dataset_summary_text", self._get_dataset_summary)
+        model.bind_func("output_mode_note", lambda: self._spec.output_mode_note)
+        model.bind_func("output_path_display", lambda: self._spec.output_path or "(not set)")
+        model.bind_func("dataset_summary_text", lambda: self._spec.dataset_summary_text)
 
         # -- Processing --
         model.bind_func("show_processing", lambda: self._is_processing)
@@ -944,6 +632,8 @@ class Plugin360Panel(lf.ui.Panel):
         # GPU extraction opt-in events
         model.bind_event("gpu_primary_action", self._on_gpu_primary_action)
         model.bind_event("gpu_copy_details", self._on_gpu_copy_details)
+        model.bind_event("select_gps_file", self._on_select_gps_file)
+        model.bind_event("clear_gps_file", self._on_clear_gps_file)
         model.bind_func("show_video_tracking_install",
                          lambda: False)
 
@@ -992,24 +682,7 @@ class Plugin360Panel(lf.ui.Panel):
 
     def _ui_signature(self):
         return (
-            self._video_loaded,
-            self._video_path,
-            self._source_mode_idx,
-            self._camera_family_idx,
-            self._camera_family_detected,
-            self._front_video_path,
-            self._back_video_path,
-            self._keep_streams,
-            self._keep_extracted_data,
-            self._extract_fps,
-            self._extract_sharpness_idx,
-            self._blur_metric_idx,
-            self._extract_all_frames,
-            self._masking_method_idx,
-            self._masking_available,
-            self._enable_masking,
-            self._enable_diagnostics,
-            self._mask_prompts_str,
+            self._spec.signature(),
             self._hf_token_input,
             self._hf_verify_text,
             self._install_busy,
@@ -1036,30 +709,9 @@ class Plugin360Panel(lf.ui.Panel):
                 self._sam3_setup_report.next_action,
                 self._sam3_setup_report.detail,
             ),
-            self._preset_idx,
-            self._output_mode_idx,
-            self._fisheye_training_output_idx,
-            self._output_size_idx,
-            self._jpeg_quality,
-            self._colmap_matcher_idx,
-            self._match_budget_idx,
-            self._colmap_max_num_matches,
-            self._sift_preset_idx,
-            self._sift_last_non_custom_preset_idx,
-            self._sift_advanced_expanded,
-            self._sift_max_features,
-            self._sift_max_image_size,
-            self._feature_type_idx,
-            self._matcher_type_idx,
-            self._mapper_idx,
-            self._ba_solver_idx,
-            self._fisheye_circle_margin,
-            self._loop_closure_enabled,
-            self._guided_matching_enabled,
-            self._sift_affine_dsp_enabled,
-            self._output_path,
             self._is_processing,
             self._processing_stage,
+            self._processing_status,
             self._processing_progress,
             tuple(self._processing_log_lines),
             self._error_message,
@@ -1078,86 +730,6 @@ class Plugin360Panel(lf.ui.Panel):
             self._processing_log_lines = self._processing_log_lines[-14:]
 
     # ── Computed text helpers ─────────────────────────────────
-
-    def _get_selected_preset_name(self) -> str:
-        if 0 <= self._preset_idx < len(PRESET_NAMES):
-            return PRESET_NAMES[self._preset_idx]
-        return DEFAULT_PRESET
-
-    @property
-    def _processing(self) -> str:
-        """Processing axis as a string: "native" | "pinhole"."""
-        return "native" if self._processing_idx == NATIVE_PROCESSING_IDX else "pinhole"
-
-    @property
-    def _output_mode_idx(self) -> int:
-        """Derived, read-only index into OUTPUT_MODES.
-
-        Computed from the two orthogonal axes (_projection, _processing).
-        The ~two dozen read sites keep working unchanged; the four former
-        write sites now set _projection / _processing_idx instead.
-
-        Fisheye has no processing axis — its output is chosen by the Training
-        output selector — so processing is pinned to "native" for fisheye and
-        the retired ("fisheye", "pinhole") combo is never derived.
-        """
-        processing = "native" if self._projection == "fisheye" else self._processing
-        return output_mode_index(self._projection, processing)
-
-    def _get_output_mode(self) -> str:
-        if 0 <= self._output_mode_idx < len(OUTPUT_MODES):
-            return OUTPUT_MODES[self._output_mode_idx]
-        return "pinhole"
-
-    def _preexisting_mask_layout_hint(self) -> str:
-        """One-line reminder of the mask folder layout the run expects."""
-        if self._projection != "fisheye":
-            return "PNG masks named to match your frames."
-        if self._fisheye_lenses == "single":
-            return "One folder of PNG masks named to match your frames."
-        if self._fisheye_folder_mode == "one":
-            return ("One folder of PNG masks using the same front_/back_ names "
-                    "as your frames.")
-        return ("A folder holding front/ and back/ subfolders of PNG masks, "
-                "named to match your frames.")
-
-    def _get_fisheye_training_output(self) -> str:
-        if 0 <= self._fisheye_training_output_idx < len(FISHEYE_TRAINING_OUTPUTS):
-            return FISHEYE_TRAINING_OUTPUTS[self._fisheye_training_output_idx]
-        return "native"
-
-    def _get_fisheye_training_output_label(self) -> str:
-        if 0 <= self._fisheye_training_output_idx < len(FISHEYE_TRAINING_OUTPUT_LABELS):
-            return FISHEYE_TRAINING_OUTPUT_LABELS[self._fisheye_training_output_idx]
-        return FISHEYE_TRAINING_OUTPUT_LABELS[0]
-
-    def _get_training_output(self) -> str:
-        """Image-folder training output (native | pinhole | both)."""
-        if 0 <= self._training_output_idx < len(IMAGE_TRAINING_OUTPUTS):
-            return IMAGE_TRAINING_OUTPUTS[self._training_output_idx]
-        return "native"
-
-    def _get_training_output_label(self) -> str:
-        if 0 <= self._training_output_idx < len(IMAGE_TRAINING_OUTPUT_LABELS):
-            return IMAGE_TRAINING_OUTPUT_LABELS[self._training_output_idx]
-        return IMAGE_TRAINING_OUTPUT_LABELS[0]
-
-    def _get_current_view_config(self):
-        preset_name = resolve_view_preset_name(
-            self._get_selected_preset_name(),
-            self._get_output_mode(),
-        )
-        return VIEW_PRESETS.get(preset_name, VIEW_PRESETS[DEFAULT_PRESET])
-
-    def _get_fisheye_preset_text(self) -> str:
-        return "OPENCV_FISHEYE × PER_FOLDER, no rig (forced)"
-
-    def _get_camera_family_detected_text(self) -> str:
-        if self._camera_family_detected is None:
-            return ""
-        family_to_label = dict(zip(CAMERA_FAMILIES, CAMERA_FAMILY_LABELS))
-        label = family_to_label.get(self._camera_family_detected, self._camera_family_detected)
-        return f"Camera family detected: {label}"
 
     @staticmethod
     def _format_sam3_status(status: str) -> str:
@@ -1415,175 +987,11 @@ class Plugin360Panel(lf.ui.Panel):
             return "Cancel Token Change"
         return "Change Token"
 
-    def _get_est_frames_text(self) -> str:
-        if not self._video_info:
-            return "Select a video source"
-        if self._extract_all_frames:
-            n = self._video_info.frame_count
-            if not n:
-                n = round(self._video_info.fps * self._video_info.duration_seconds)
-            return f"All frames: ~{n}"
-        interval = 1.0 / max(0.1, self._extract_fps)
-        base = VideoAnalyzer.estimate_frame_count(self._video_info, interval)
-        preset = EXTRACT_SHARPNESS_PRESETS[self._extract_sharpness_idx]
-        if preset["scene_threshold"] > 0:
-            extra = int(base * 0.2)
-            return f"Estimated frames   ~{base}\u2013{base + extra}"
-        return f"Estimated frames   ~{base}"
-
     def _get_gpu_indicator_text(self) -> str:
         from ..core.sharpest_extractor import SharpestExtractor
         if SharpestExtractor._gpu_available():
             return "GPU"
         return "CPU"
-
-    def _get_coverage_text(self) -> str:
-        if self._get_output_mode() == "fisheye":
-            training_output = self._get_fisheye_training_output()
-            if training_output == "pinhole":
-                return "8 pinhole crops per registered fisheye lens"
-            if training_output == "both":
-                return "Native fisheye plus 8 pinhole crops per registered lens"
-            return "2 fisheye images per pair (front + back, native resolution)"
-        name = resolve_view_preset_name(
-            self._get_selected_preset_name(),
-            self._get_output_mode(),
-        )
-        return COVERAGE_DESCRIPTIONS.get(name, "")
-
-    def _get_total_output_text(self) -> str:
-        output_mode = self._get_output_mode()
-        if output_mode == "fisheye":
-            training_output = self._get_fisheye_training_output()
-            if not self._video_info:
-                if training_output == "pinhole":
-                    return "16 pinhole crops per complete pair"
-                if training_output == "both":
-                    return "2 native fisheye images + 16 pinhole crops per complete pair"
-                return "2 fisheye images per pair (front + back)"
-            _interval_fish = 1.0 / max(0.1, self._extract_fps)
-            _pairs_fish = VideoAnalyzer.estimate_frame_count(self._video_info, _interval_fish)
-            if self._fisheye_single_lens:
-                # One lens: 1 native frame and 8 propagated crops per frame.
-                if training_output == "pinhole":
-                    return f"~{_pairs_fish} frames x 8 = {8 * _pairs_fish:,} pinhole crops"
-                if training_output == "both":
-                    return f"~{_pairs_fish} frames x 9 = {9 * _pairs_fish:,} total images"
-                return f"~{_pairs_fish:,} fisheye frames"
-            if training_output == "pinhole":
-                return f"~{_pairs_fish} pairs x 16 = {16 * _pairs_fish:,} pinhole crops"
-            if training_output == "both":
-                return f"~{_pairs_fish} pairs x 18 = {18 * _pairs_fish:,} total images"
-            return f"~{_pairs_fish} pairs x 2 = {2 * _pairs_fish:,} fisheye images"
-        vc = self._get_current_view_config()
-        views = vc.total_views()
-        if not self._video_info:
-            if output_mode == "erp_native":
-                return "1 ERP image per frame"
-            return f"{views} views per frame"
-        interval = 1.0 / max(0.1, self._extract_fps)
-        frames = VideoAnalyzer.estimate_frame_count(self._video_info, interval)
-        total = views * frames
-        if output_mode == "erp_native":
-            training = self._get_training_output()
-            if training == "both":
-                return (
-                    f"~{frames:,} ERP images + {views} \u00d7 {frames} "
-                    f"= {total:,} propagated crops"
-                )
-            if training == "pinhole":
-                return f"{views} \u00d7 {frames} = {total:,} propagated crops"
-            return f"~{frames:,} ERP images"
-        return f"{views} views \u00d7 {frames} frames = {total:,} images"
-
-    def _get_dataset_summary(self) -> str:
-        output_mode = self._get_output_mode()
-        if self._source_mode_idx == 2:
-            # Image-folder mode (AR-N4): summarise the folder selection.
-            proc = "Pinhole" if self._processing_idx == PINHOLE_PROCESSING_IDX else "Native"
-            if self._processing_idx == NATIVE_PROCESSING_IDX:
-                # Native gains the training-output choice; spell out what the
-                # run actually delivers (two datasets for "Both").
-                training = self._get_training_output()
-                if training == "both":
-                    proc = "Native + propagated Pinhole"
-                elif training == "pinhole":
-                    proc = "Propagated Pinhole"
-            if self._projection == "erp":
-                where = self._image_dir or "(no folder selected)"
-                return f"Image folder (Equirectangular) | {proc} | {where}"
-            if self._fisheye_lenses == "single":
-                where = self._fisheye_dir or "(no folder selected)"
-                mode = "single lens"
-            elif self._fisheye_folder_mode == "one":
-                where = self._fisheye_dir or "(no folder selected)"
-                mode = "one folder"
-            else:
-                front = self._front_dir or "(front not set)"
-                back = self._back_dir or "(back not set)"
-                where = f"{front} + {back}"
-                mode = "two folders"
-            fam = (
-                CAMERA_FAMILY_LABELS[self._camera_family_idx]
-                if 0 <= self._camera_family_idx < len(CAMERA_FAMILY_LABELS)
-                else "unknown"
-            )
-            return f"Image folder (Fisheye, {mode}) | {fam} | {proc} | {where}"
-        if output_mode == "fisheye":
-            family = self._camera_family_detected
-            if family is None and 0 <= self._camera_family_idx < len(CAMERA_FAMILIES):
-                family = CAMERA_FAMILIES[self._camera_family_idx]
-            family_label = (
-                CAMERA_FAMILY_LABELS[CAMERA_FAMILIES.index(family)]
-                if family in CAMERA_FAMILIES else (family or "unknown")
-            )
-            if self._source_mode_idx == 1:
-                if self._front_video_path and self._back_video_path:
-                    return (
-                        f"Fisheye (split) | {family_label} | "
-                        f"{self._get_fisheye_training_output_label()} | "
-                        "OPENCV_FISHEYE \u00d7 2 cameras"
-                    )
-                return "Fisheye (split) \u2014 front + back not yet selected"
-            if not self._video_loaded:
-                return "No video loaded"
-            interval = 1.0 / max(0.1, self._extract_fps)
-            pairs = (
-                VideoAnalyzer.estimate_frame_count(self._video_info, interval)
-                if self._video_info else 0
-            )
-            if self._fisheye_single_lens:
-                # No camera family for a bare single-lens file \u2014 don't let the
-                # dropdown's default leak into the summary.
-                return (
-                    "Fisheye (single lens) | "
-                    f"{self._get_fisheye_training_output_label()} | "
-                    "OPENCV_FISHEYE \u00d7 1 camera | "
-                    f"~{pairs:,} frames"
-                )
-            return (
-                f"Fisheye | {family_label} | "
-                f"{self._get_fisheye_training_output_label()} | "
-                "OPENCV_FISHEYE \u00d7 2 cameras | "
-                f"~{pairs:,} pairs"
-            )
-
-        if not self._video_loaded:
-            return "No video loaded"
-        vc = self._get_current_view_config()
-        views = vc.total_views()
-        interval = 1.0 / max(0.1, self._extract_fps)
-        frames = VideoAnalyzer.estimate_frame_count(self._video_info, interval) if self._video_info else 0
-        total = views * frames
-        if output_mode == "erp_native":
-            return f"ERP (Native) | {frames:,} ERP frames | EQUIRECTANGULAR"
-        return f"Pinhole (COLMAP) | {total:,} images | {self._output_size}px"
-
-    def _get_match_budget_text(self) -> str:
-        return (
-            f"Up to {self._colmap_max_num_matches:,} matches per image pair. "
-            "Higher limits preserve more correspondences but cost more time and memory."
-        )
 
     def _get_processing_recent_text(self) -> str:
         """Return a compact recent-activity view for the live processing card."""
@@ -1598,17 +1006,7 @@ class Plugin360Panel(lf.ui.Panel):
         return "\n".join(lines[-6:])
 
     def _get_matcher_and_tier(self) -> tuple[str, str]:
-        matcher = (
-            COLMAP_MATCHERS[self._colmap_matcher_idx]
-            if 0 <= self._colmap_matcher_idx < len(COLMAP_MATCHERS)
-            else "sequential"
-        )
-        tier = (
-            MATCH_BUDGET_TIERS[self._match_budget_idx]
-            if 0 <= self._match_budget_idx < len(MATCH_BUDGET_TIERS)
-            else "custom"
-        )
-        return matcher, tier
+        return self._spec.colmap_matcher, self._spec.match_budget_tier
 
     def _resolve_import_target(self, dataset_path: str) -> tuple[str, str]:
         """Normalize a finished dataset path for LichtFeld's import flow.
@@ -1739,7 +1137,7 @@ class Plugin360Panel(lf.ui.Panel):
         matcher, tier = self._get_matcher_and_tier()
         lines.append(f"Matcher: {matcher}")
         lines.append(f"Match limit: {tier}")
-        lines.append(f"Max. matches: {self._colmap_max_num_matches:,} per pair")
+        lines.append(f"Max. matches: {self._spec.colmap_max_num_matches:,} per pair")
         if result.preset_signature:
             lines.append(f"Preset geometry: {result.preset_signature}")
         if result.mask_backend_name:
@@ -1752,7 +1150,7 @@ class Plugin360Panel(lf.ui.Panel):
         if result.mask_diagnostics_path:
             self._append_mask_diagnostics_lines(lines, result.mask_diagnostics_path)
 
-        output_root = Path(self._output_path) if self._output_path else None
+        output_root = Path(self._spec.output_path) if self._spec.output_path else None
         if output_root:
             source_frames = self._count_output_images(output_root / "extracted" / "frames")
             output_images = self._count_output_images(output_root / "images")
@@ -1789,13 +1187,13 @@ class Plugin360Panel(lf.ui.Panel):
         matcher, tier = self._get_matcher_and_tier()
         lines.append(f"Matcher: {matcher}")
         lines.append(f"Match limit: {tier}")
-        lines.append(f"Max. matches: {self._colmap_max_num_matches:,} per pair")
+        lines.append(f"Max. matches: {self._spec.colmap_max_num_matches:,} per pair")
         if result.preset_signature:
             lines.append(f"Preset geometry: {result.preset_signature}")
         if result.mask_diagnostics_path:
             self._append_mask_diagnostics_lines(lines, result.mask_diagnostics_path)
 
-        output_root = Path(self._output_path) if self._output_path else None
+        output_root = Path(self._spec.output_path) if self._spec.output_path else None
         if output_root:
             try:
                 source_frames = self._count_output_images(output_root / "extracted" / "frames")
@@ -1827,10 +1225,10 @@ class Plugin360Panel(lf.ui.Panel):
         tier: str,
         report_error: str = "",
     ) -> None:
-        if not self._output_path:
+        if not self._spec.output_path:
             return
 
-        metadata_dir = Path(self._output_path) / "metadata"
+        metadata_dir = Path(self._spec.output_path) / "metadata"
         metadata_dir.mkdir(exist_ok=True)
         timing_path = metadata_dir / "timing.json"
         mask_diagnostics_summary = self._load_mask_diagnostics_summary(
@@ -1846,7 +1244,7 @@ class Plugin360Panel(lf.ui.Panel):
                 "aligned_cameras": result.num_aligned_cameras,
                 "matcher": matcher,
                 "match_budget_tier": tier,
-                "max_num_matches": self._colmap_max_num_matches,
+                "max_num_matches": self._spec.colmap_max_num_matches,
                 "preset_geometry": result.preset_signature,
                 "views_per_frame": result.views_per_frame,
                 "registered_frames": result.num_registered_frames,
@@ -1883,7 +1281,7 @@ class Plugin360Panel(lf.ui.Panel):
         matcher, tier = self._get_matcher_and_tier()
         lines.append(f"Matcher: {matcher}")
         lines.append(f"Match limit: {tier}")
-        lines.append(f"Max. matches: {self._colmap_max_num_matches:,} per pair")
+        lines.append(f"Max. matches: {self._spec.colmap_max_num_matches:,} per pair")
         if result.preset_signature:
             lines.append(f"Preset geometry: {result.preset_signature}")
         if result.mask_backend_name:
@@ -1901,7 +1299,7 @@ class Plugin360Panel(lf.ui.Panel):
             # Image-folder runs read frames the user supplied; nothing is
             # extracted from a video, so don't report them as such.
             frames_label = (
-                "Frames read" if self._source_mode_idx == 2 else "Frames extracted"
+                "Frames read" if self._spec.is_image_folder else "Frames extracted"
             )
             lines.append(f"{frames_label}: {result.num_source_frames}")
             lines.append(f"Views per frame: {result.views_per_frame}")
@@ -1943,62 +1341,36 @@ class Plugin360Panel(lf.ui.Panel):
         summary = f"Completed in {total:.1f}s - {', '.join(parts)}"
         return summary, "\n".join(lines)
 
-    # ── Setters (called by data model on user input) ──────────
+    # ── Setters (thin RmlUI adapter delegating to self._spec) ─
 
     def _set_extract_fps(self, val):
-        try:
-            v = float(val)
-            if 0.1 <= v <= 5.0:
-                self._extract_fps = v
-        except (ValueError, TypeError):
-            pass
+        self._spec.set_extract_fps(val)
 
     def _set_extract_sharpness(self, val):
-        try:
-            v = int(float(val))
-            if 0 <= v < len(EXTRACT_SHARPNESS_PRESETS):
-                self._extract_sharpness_idx = v
-        except (ValueError, TypeError):
-            pass
+        self._spec.set_extract_sharpness(val)
 
     def _set_blur_metric(self, val):
-        try:
-            v = int(float(val))
-            if 0 <= v < len(BLUR_METRICS):
-                self._blur_metric_idx = v
-        except (ValueError, TypeError):
-            pass
+        self._spec.set_blur_metric(val)
 
     def _set_extract_all_frames(self, val):
-        if isinstance(val, bool):
-            self._extract_all_frames = val
-        else:
-            self._extract_all_frames = str(val).lower() in ("true", "1", "yes", "on")
+        self._spec.set_extract_all_frames(val)
 
     def _set_jpeg_quality(self, val):
-        try:
-            v = int(float(val))
-            if 50 <= v <= 100:
-                self._jpeg_quality = v
-        except (ValueError, TypeError):
-            pass
+        self._spec.set_jpeg_quality(val)
 
     def _set_enable_masking(self, val):
-        self._enable_masking = bool(val) and self._masking_available
+        self._spec.set_enable_masking(val)
 
     def _set_mask_prompts(self, val):
-        self._mask_prompts_str = str(val)
+        self._spec.set_mask_prompts(val)
 
     def _selected_masking_ready(self) -> bool:
         return self._setup_state.sam3_ready
 
     def _refresh_masking_availability(self, *, auto_enable: bool = False) -> None:
-        ready = self._selected_masking_ready()
-        self._masking_available = ready
-        if auto_enable:
-            self._enable_masking = ready
-        else:
-            self._enable_masking = self._enable_masking and ready
+        self._spec.set_masking_available(
+            self._selected_masking_ready(), auto_enable=auto_enable
+        )
 
     def _start_setup_probe(self, *, auto_enable: bool = False) -> None:
         if self._setup_probe_started:
@@ -2026,8 +1398,7 @@ class Plugin360Panel(lf.ui.Panel):
             except Exception:
                 logger.exception("GPU extraction state probe failed")
             finally:
-                if self._handle:
-                    self._handle.dirty_all()
+                self._request_ui_update()
 
         threading.Thread(target=_probe, daemon=True).start()
 
@@ -2261,7 +1632,7 @@ class Plugin360Panel(lf.ui.Panel):
                 self._install_button_text = "Default Masking Repaired"
             else:
                 self._install_button_text = "Repair failed — retry"
-                self._enable_masking = False
+                self._spec.set_enable_masking(False)
             if self._handle:
                 self._handle.dirty_all()
 
@@ -2289,7 +1660,7 @@ class Plugin360Panel(lf.ui.Panel):
                 self._install_button_text = "SAM v2 runtime repaired"
             else:
                 self._install_button_text = "Repair failed — retry"
-                self._enable_masking = False
+                self._spec.set_enable_masking(False)
             if self._handle:
                 self._handle.dirty_all()
 
@@ -2345,7 +1716,7 @@ class Plugin360Panel(lf.ui.Panel):
                     self._hf_verify_text = self._sam3_setup_report.message
                     self._hf_verify_ok = False
                     self._refresh_masking_availability()
-                    self._enable_masking = False
+                    self._spec.set_enable_masking(False)
                 self._install_button_text = "Retry Install"
             self._sam3_check_button_text = "Re-check Setup"
             if self._handle:
@@ -2433,8 +1804,7 @@ class Plugin360Panel(lf.ui.Panel):
                 nonlocal last
                 last = msg
                 self._gpu_progress_text = msg
-                if self._handle:
-                    self._handle.dirty_all()
+                self._request_ui_update()
 
             ok = gpu.stage_enable(on_output=_progress)
             state = gpu.get_state()
@@ -2445,8 +1815,7 @@ class Plugin360Panel(lf.ui.Panel):
                 # failure line visible next to the Enable button.
                 self._gpu_notice_text = last or "GPU setup failed."
             self._gpu_busy = False
-            if self._handle:
-                self._handle.dirty_all()
+            self._request_ui_update()
 
         threading.Thread(target=_work, daemon=True).start()
 
@@ -2462,335 +1831,125 @@ class Plugin360Panel(lf.ui.Panel):
         except OSError:
             logger.exception("Copying GPU diagnostics failed")
 
+    def _dirty(self) -> None:
+        if self._handle:
+            self._handle.dirty_all()
+
     def _set_preset(self, val):
-        try:
-            idx = int(val)
-            if 0 <= idx < len(PRESET_NAMES):
-                self._preset_idx = idx
-        except (ValueError, TypeError):
-            pass
+        self._spec.set_preset_idx(val)
 
     def _set_output_size_idx(self, val):
-        try:
-            idx = int(val)
-            if 0 <= idx < len(OUTPUT_SIZES):
-                self._output_size_idx = idx
-                self._output_size = OUTPUT_SIZES[idx]
-        except (ValueError, TypeError):
-            pass
+        self._spec.set_output_size_idx(val)
 
     def _set_colmap_matcher(self, val):
-        try:
-            idx = int(val)
-            if 0 <= idx < len(COLMAP_MATCHERS):
-                self._colmap_matcher_idx = idx
-        except (ValueError, TypeError):
-            pass
+        self._spec.set_colmap_matcher_idx(val)
 
     def _set_match_budget_idx(self, val):
-        try:
-            idx = int(val)
-            if 0 <= idx < len(MATCH_BUDGET_TIERS):
-                self._match_budget_idx = idx
-                tier = MATCH_BUDGET_TIERS[idx]
-                if tier != "custom":
-                    self._colmap_max_num_matches = MATCH_BUDGETS[tier]
-        except (ValueError, TypeError):
-            pass
+        self._spec.set_match_budget_idx(val)
 
     def _set_colmap_max_matches(self, val):
-        try:
-            max_matches = int(float(val))
-            max_matches = max(1024, min(80000, max_matches))
-            self._colmap_max_num_matches = max_matches
-
-            matched_tier = None
-            for idx, tier in enumerate(MATCH_BUDGET_TIERS):
-                if tier == "custom":
-                    continue
-                if MATCH_BUDGETS[tier] == max_matches:
-                    matched_tier = idx
-                    break
-
-            if matched_tier is None:
-                self._match_budget_idx = len(MATCH_BUDGET_TIERS) - 1
-            else:
-                self._match_budget_idx = matched_tier
-            self._recompute_sift_preset_from_values()
-        except (ValueError, TypeError):
-            pass
+        self._spec.set_colmap_max_matches(val)
 
     # ── SIFT controls ─────────────────────────────────────────
 
-    def _get_sift_mode_key(self) -> str:
-        """Return the SIFT_PRESET_MATRIX key for the current output_mode_idx."""
-        if 0 <= self._output_mode_idx < len(OUTPUT_MODES):
-            return OUTPUT_MODES[self._output_mode_idx]
-        return "pinhole"
-
     def _set_sift_preset_idx(self, val):
-        try:
-            idx = int(val)
-            if not (0 <= idx < len(SIFT_PRESETS)):
-                return
-            self._sift_preset_idx = idx
-            if idx != SIFT_CUSTOM_IDX:
-                # Normal or High: snap slider values to the new preset row and
-                # remember this as the "Reset to X" target.
-                self._sift_last_non_custom_preset_idx = idx
-                mode_key = self._get_sift_mode_key()
-                preset_name = SIFT_PRESETS[idx]
-                feat, size, matches = SIFT_PRESET_MATRIX[(mode_key, preset_name)]
-                self._sift_max_features = feat
-                self._sift_max_image_size = size
-                self._colmap_max_num_matches = matches
-                # If the current extractor is not SIFT, cap max_features at
-                # the extractor's documented default (e.g. 2048 for ALIKED).
-                cur_feat_type = FEATURE_TYPES[self._feature_type_idx]
-                feat_cap = _FEATURE_MAX_DEFAULTS.get(cur_feat_type)
-                if feat_cap is not None and self._sift_max_features > feat_cap:
-                    self._sift_max_features = feat_cap
-            # Refresh sister bindings (max_features_str / max_image_size_str
-            # plus show_sift_reset / sift_preset_label) so the slider widgets
-            # actually re-read their data-value after the snap.
-            if self._handle:
-                self._handle.dirty_all()
-        except (ValueError, TypeError):
-            pass
+        if self._spec.set_sift_preset_idx(val):
+            self._dirty()
 
     def _set_sift_max_features(self, val):
-        try:
-            v = int(float(val))
-            v = max(1024, min(32768, v))
-            if v == self._sift_max_features:
-                return
-            self._sift_max_features = v
-            self._recompute_sift_preset_from_values()
-            if self._handle:
-                self._handle.dirty_all()
-        except (ValueError, TypeError):
-            pass
+        if self._spec.set_sift_max_features(val):
+            self._dirty()
 
     def _set_sift_max_image_size(self, val):
-        try:
-            v = int(float(val))
-            v = max(1024, min(4096, v))
-            if v == self._sift_max_image_size:
-                return
-            self._sift_max_image_size = v
-            self._recompute_sift_preset_from_values()
-            if self._handle:
-                self._handle.dirty_all()
-        except (ValueError, TypeError):
-            pass
-
-    def _recompute_sift_preset_from_values(self) -> None:
-        """Auto-flip _sift_preset_idx based on whether (max_features,
-        max_image_size) exactly matches a Normal/High row of the active
-        output mode. Editing back to a preset value flips Custom → preset.
-        """
-        mode_key = self._get_sift_mode_key()
-        cur = (self._sift_max_features, self._sift_max_image_size, self._colmap_max_num_matches)
-        if cur == SIFT_PRESET_MATRIX.get((mode_key, "normal")):
-            self._sift_preset_idx = SIFT_NORMAL_IDX
-            self._sift_last_non_custom_preset_idx = SIFT_NORMAL_IDX
-        elif cur == SIFT_PRESET_MATRIX.get((mode_key, "high")):
-            self._sift_preset_idx = SIFT_HIGH_IDX
-            self._sift_last_non_custom_preset_idx = SIFT_HIGH_IDX
-        else:
-            # Don't update last_non_custom — preserves the Reset target.
-            self._sift_preset_idx = SIFT_CUSTOM_IDX
-
-    def _resnap_sift_for_mode(self, force: bool = False) -> None:
-        """Called when output_mode changes. If user is on Normal/High,
-        re-snap slider values to the new mode's matrix row. If Custom,
-        leave values alone — Custom values persist across mode switches.
-
-        Args:
-            force: If True, snap to the last non-custom preset even if
-                the current preset is Custom. Used on auto-detect to
-                ensure fisheye defaults override stale initial values.
-        """
-        if self._sift_preset_idx == SIFT_CUSTOM_IDX and not force:
-            return
-        if force and self._sift_preset_idx == SIFT_CUSTOM_IDX:
-            self._sift_preset_idx = self._sift_last_non_custom_preset_idx
-        mode_key = self._get_sift_mode_key()
-        preset_name = SIFT_PRESETS[self._sift_preset_idx]
-        feat, size, matches = SIFT_PRESET_MATRIX[(mode_key, preset_name)]
-        self._sift_max_features = feat
-        self._sift_max_image_size = size
-        self._colmap_max_num_matches = matches
-        # Cap max_features for non-SIFT extractors
-        cur_feat_type = FEATURE_TYPES[self._feature_type_idx]
-        feat_cap = _FEATURE_MAX_DEFAULTS.get(cur_feat_type)
-        if feat_cap is not None and self._sift_max_features > feat_cap:
-            self._sift_max_features = feat_cap
-        # Preset index must reflect actual capped values — without this call,
-        # an extractor cap can leave _sift_preset_idx claiming "Normal" while
-        # the actual feat value no longer matches that preset row.
-        self._recompute_sift_preset_from_values()
-
-    def _show_sift_reset(self) -> bool:
-        """Reset pill is visible only when sliders are exposed AND the user
-        has dragged values away from a preset (preset == Custom).
-        """
-        return self._sift_advanced_expanded and self._sift_preset_idx == SIFT_CUSTOM_IDX
-
-    def _get_sift_preset_reset_label(self) -> str:
-        """Label for the Reset button — the Normal/High target it restores to."""
-        idx = self._sift_last_non_custom_preset_idx
-        if 0 <= idx < len(SIFT_PRESET_LABELS):
-            return SIFT_PRESET_LABELS[idx]
-        return SIFT_PRESET_LABELS[SIFT_NORMAL_IDX]
+        if self._spec.set_sift_max_image_size(val):
+            self._dirty()
 
     def _on_toggle_sift_advanced(self, handle, event, args):
         del handle, event, args
-        self._sift_advanced_expanded = not self._sift_advanced_expanded
-        if self._handle:
-            self._handle.dirty_all()
+        self._spec.toggle_sift_advanced()
+        self._dirty()
 
     def _on_reset_sift_to_preset(self, handle, event, args):
         del handle, event, args
-        target_idx = self._sift_last_non_custom_preset_idx
-        if not (0 <= target_idx < len(SIFT_PRESETS)) or target_idx == SIFT_CUSTOM_IDX:
-            target_idx = SIFT_NORMAL_IDX
-        mode_key = self._get_sift_mode_key()
-        preset_name = SIFT_PRESETS[target_idx]
-        feat, size, matches = SIFT_PRESET_MATRIX[(mode_key, preset_name)]
-        self._sift_max_features = feat
-        self._sift_max_image_size = size
-        self._colmap_max_num_matches = matches
-        self._sift_preset_idx = target_idx
-        if self._handle:
-            self._handle.dirty_all()
+        self._spec.reset_sift_to_preset()
+        self._dirty()
 
     # ── COLMAP 4.1 controls ──────────────────────────────────
 
     def _set_feature_type_idx(self, val):
-        try:
-            idx = int(val)
-            if 0 <= idx < len(FEATURE_TYPES):
-                old_type = FEATURE_TYPES[self._feature_type_idx]
-                self._feature_type_idx = idx
-                new_type = FEATURE_TYPES[idx]
-                # Reset max_features to new extractor's default if user hasn't
-                # manually adjusted (i.e., current value matches old default)
-                old_default = _FEATURE_MAX_DEFAULTS.get(old_type, 8192)
-                if self._sift_max_features == old_default:
-                    new_default = _FEATURE_MAX_DEFAULTS.get(new_type, 8192)
-                    self._sift_max_features = new_default
-                if self._handle:
-                    self._handle.dirty_all()
-        except (ValueError, TypeError):
-            pass
+        if self._spec.set_feature_type_idx(val):
+            self._dirty()
 
     def _set_matcher_type_idx(self, val):
-        try:
-            idx = int(val)
-            if 0 <= idx < len(MATCHER_TYPES):
-                self._matcher_type_idx = idx
-        except (ValueError, TypeError):
-            pass
+        self._spec.set_matcher_type_idx(val)
 
     def _set_mapper_idx(self, val):
-        try:
-            idx = int(val)
-            if 0 <= idx < len(MAPPERS):
-                self._mapper_idx = idx
-        except (ValueError, TypeError):
-            pass
+        self._spec.set_mapper_idx(val)
 
     def _set_ba_solver_idx(self, val):
-        try:
-            idx = int(val)
-            if 0 <= idx < len(BA_SOLVERS):
-                self._ba_solver_idx = idx
-        except (ValueError, TypeError):
-            pass
+        self._spec.set_ba_solver_idx(val)
 
     def _set_loop_closure(self, val):
-        self._loop_closure_enabled = bool(val)
-        if self._handle:
-            self._handle.dirty_all()
+        self._spec.set_loop_closure(val)
+        self._dirty()
 
     def _set_guided_matching(self, val):
-        self._guided_matching_enabled = bool(val)
-        if self._handle:
-            self._handle.dirty_all()
+        self._spec.set_guided_matching(val)
+        self._dirty()
 
     def _set_sift_affine_dsp(self, val):
-        self._sift_affine_dsp_enabled = bool(val)
-        if self._handle:
-            self._handle.dirty_all()
+        self._spec.set_sift_affine_dsp(val)
+        self._dirty()
+
+    def _set_dual_fisheye_rig(self, val):
+        self._spec.set_dual_fisheye_rig(val)
+        self._dirty()
+
+    def _set_dual_fisheye_baseline_mm(self, val):
+        self._spec.set_dual_fisheye_baseline_mm(val)
+        self._dirty()
+
+    def _set_dual_fisheye_layout_idx(self, val):
+        self._spec.set_dual_fisheye_layout_idx(val)
+        self._dirty()
+
+    def _set_use_gps(self, val):
+        self._spec.set_use_gps(val)
+        self._dirty()
+
+    def _set_gps_max_distance_m(self, val):
+        self._spec.set_gps_max_distance_m(val)
+        self._dirty()
+
+    def _on_select_gps_file(self, handle, event, args):
+        del handle, event, args
+        path = ""
+        if os.name == "nt":
+            path = _open_file_via_win32(
+                "Select GPS Sidecar File",
+                [
+                    ("GPS files (*.gpx, *.srt, *.csv)", "*.gpx;*.srt;*.csv"),
+                    ("All files (*.*)", "*.*"),
+                ],
+            )
+        if path:
+            self._spec.set_gps_file_path(path)
+            self._dirty()
+
+    def _on_clear_gps_file(self, handle, event, args):
+        del handle, event, args
+        self._spec.clear_gps_file_path()
+        self._dirty()
 
     def _set_sequential_overlap(self, val):
-        try:
-            v = int(float(val))
-            self._sequential_overlap = max(2, min(20, v))
-        except (ValueError, TypeError):
-            pass
-
-    def _get_ba_solver_note(self) -> str:
-        solver = BA_SOLVERS[self._ba_solver_idx] if 0 <= self._ba_solver_idx < len(BA_SOLVERS) else "auto"
-        output_mode = self._get_output_mode()
-        # Effective mapper: erp_native forces incremental regardless of the
-        # dropdown (pipeline._erp_native_solve hardcodes it), so the note
-        # must not describe GLOMAP there.
-        is_glomap = self._mapper_idx == 1 and output_mode != "erp_native"
-        # Caspar is only eligible for PINHOLE/SIMPLE_RADIAL; fisheye
-        # (OPENCV_FISHEYE) and erp_native (EQUIRECTANGULAR) always route
-        # global BA to Ceres-GPU on model grounds.
-        caspar_eligible_model = output_mode == "pinhole"
-
-        if solver == "ceres":
-            return "Ceres CPU solver (no GPU — for debugging/comparison)."
-
-        # GLOMAP has a single BA option (no separate local/global).
-        if is_glomap:
-            if solver == "caspar" and caspar_eligible_model:
-                return "GLOMAP BA runs on Ceres-GPU (Caspar excluded here: converges prematurely under GLOMAP)."
-            if solver == "auto" and caspar_eligible_model:
-                return "GLOMAP BA runs on Ceres-GPU (Caspar excluded under GLOMAP)."
-            return "GLOMAP BA runs on Ceres-GPU (cuDSS)."
-
-        # Incremental mapper (local + global BA are distinct)
-        if solver == "auto":
-            if caspar_eligible_model:
-                return "Hybrid: Ceres-GPU local BA + Caspar global BA."
-            model = "OPENCV_FISHEYE" if output_mode == "fisheye" else "EQUIRECTANGULAR"
-            return f"Hybrid: Ceres-GPU on both local and global BA ({model})."
-        if solver == "caspar":
-            if caspar_eligible_model:
-                return "Caspar GPU BA on both local and global (fast, PINHOLE only)."
-            model = "OPENCV_FISHEYE" if output_mode == "fisheye" else "EQUIRECTANGULAR"
-            return f"{model} not supported by Caspar — will fall back to Ceres-GPU."
-        # ceres_gpu
-        return "Ceres with cuDSS GPU acceleration on both local and global BA."
-
-    def _get_mapper_note(self) -> str:
-        """Warning when GLOMAP is selected in a rig-dependent output mode."""
-        if self._mapper_idx != 1:  # not GLOMAP
-            return ""
-        mode = self._get_output_mode()
-        if mode == "fisheye":
-            return ""  # fisheye native doesn't use rig constraints
-        # erp_native never reaches here: the Mapper dropdown is hidden in that
-        # mode (show_mapper_select), so GLOMAP can't be selected.
-        return ("GLOMAP lacks rig constraints — cameras will drift relative to "
-                "each other. Use Incremental mapper for rig-dependent modes.")
+        self._spec.set_sequential_overlap(val)
 
     def _set_fisheye_circle_margin(self, val):
-        try:
-            v = float(val)
-            if 0 <= v <= 15:
-                self._fisheye_circle_margin = v
-        except (ValueError, TypeError):
-            pass
+        self._spec.set_fisheye_circle_margin(val)
 
     def _get_vocab_tree_status(self) -> str:
         """Status text showing which bundled vocab tree will be used."""
-        feat = FEATURE_TYPES[self._feature_type_idx]
+        feat = FEATURE_TYPES[self._spec.feature_type_idx]
         tree = _VOCAB_TREE_BUNDLED.get(feat)
         if tree and tree.exists():
             return tree.name
@@ -2799,123 +1958,33 @@ class Plugin360Panel(lf.ui.Panel):
                 return f"{p.name} (fallback)"
         return "Not available — no bundled tree found"
 
-    def _apply_mode_side_effects(self, force_sift: bool = False) -> None:
-        """Apply everything that must follow an output-mode change, driven by
-        the derived mode string (not a raw idx). Shared by the Output Mode
-        dropdown and the auto-detect transitions (split entry / dual-fisheye
-        load) so all three paths stay in agreement.
-
-        force_sift is passed through to _resnap_sift_for_mode: the dropdown
-        passes False (respects a user's Custom SIFT slider state); auto-detect
-        transitions pass True (deliberately replace stale Custom values so the
-        detected projection's defaults win).
-        """
-        mode = self._get_output_mode()
-        # Snap SIFT to the new mode's preset row (no-op if Custom and not forced).
-        self._resnap_sift_for_mode(force=force_sift)
-        # Force incremental mapper for rig-dependent modes (GLOMAP lacks the
-        # constant_rigs constraint). Native fisheye is the only exempt mode.
-        if mode != "fisheye" and self._mapper_idx != 0:
-            self._mapper_idx = 0
-        # Refresh bindings after the changes.
-        if self._handle:
-            self._handle.dirty_all()
-
     def _set_processing_idx(self, val):
-        """Bound to the collapsed Native/Pinhole Output Mode dropdown. Sets the
-        processing axis; projection is orthogonal and auto-detected."""
-        try:
-            idx = int(val)
-            if idx in (NATIVE_PROCESSING_IDX, PINHOLE_PROCESSING_IDX):
-                self._processing_idx = idx
-                self._apply_mode_side_effects(force_sift=False)
-        except (ValueError, TypeError):
-            pass
-
-    def _set_fisheye_training_output(self, val):
-        try:
-            idx = int(val)
-            if 0 <= idx < len(FISHEYE_TRAINING_OUTPUTS):
-                self._fisheye_training_output_idx = idx
-                if self._handle:
-                    self._handle.dirty_all()
-        except (ValueError, TypeError):
-            pass
+        self._spec.set_processing_idx(val)
+        self._dirty()
 
     def _set_training_output(self, val):
-        try:
-            idx = int(val)
-            if 0 <= idx < len(IMAGE_TRAINING_OUTPUTS):
-                self._training_output_idx = idx
-                if self._handle:
-                    self._handle.dirty_all()
-        except (ValueError, TypeError):
-            pass
-
-    def _get_output_mode_note(self) -> str:
-        if self._output_mode_idx == ERP_NATIVE_OUTPUT_MODE_IDX:
-            return (
-                "Reconstructs the equirectangular frames directly with COLMAP's "
-                "native equirectangular camera model — faster and simpler, with "
-                "no pinhole reframing to align. A Pinhole or Both training "
-                "output still derives pinhole crops from that native solve."
-            )
-        if self._output_mode_idx == FISHEYE_OUTPUT_MODE_IDX:
-            if self._fisheye_single_lens:
-                return (
-                    "Outputs raw fisheye frames aligned via COLMAP's "
-                    "OPENCV_FISHEYE camera model — one lens, one camera, "
-                    "calibrated by bundle adjustment."
-                )
-            return (
-                "Outputs raw fisheye frames aligned via COLMAP's OPENCV_FISHEYE "
-                "camera model with PER_FOLDER mode. Each lens (front/back) is "
-                "calibrated independently by bundle adjustment."
-            )
-        return ""
+        self._spec.set_training_output_idx(val)
+        self._dirty()
 
     def _set_output_path(self, val):
-        self._output_path = str(val)
-
-    # ── Dual fisheye state setters ────────────────────────────
+        self._spec.set_output_path(val)
 
     def _set_source_mode(self, val):
-        try:
-            idx = int(val)
-            if 0 <= idx < len(SOURCE_MODES):
-                self._source_mode_idx = idx
-        except (ValueError, TypeError):
-            pass
+        self._spec.set_source_mode_idx(val)
 
     def _set_camera_family(self, val):
-        try:
-            idx = int(val)
-            if 0 <= idx < len(CAMERA_FAMILIES):
-                self._camera_family_idx = idx
-        except (ValueError, TypeError):
-            pass
+        self._spec.set_camera_family_idx(val)
 
     def _set_keep_streams(self, val):
-        if isinstance(val, bool):
-            self._keep_streams = val
-        else:
-            self._keep_streams = str(val).lower() in ("true", "1", "yes", "on")
+        self._spec.set_keep_streams(val)
 
     def _set_keep_extracted_data(self, val):
-        if isinstance(val, bool):
-            self._keep_extracted_data = val
-        else:
-            self._keep_extracted_data = str(val).lower() in ("true", "1", "yes", "on")
+        self._spec.set_keep_extracted_data(val)
 
     def _set_keep_source_images(self, val):
-        if isinstance(val, bool):
-            self._keep_source_images = val
-        else:
-            self._keep_extracted_data = str(val).lower() in ("true", "1", "yes", "on")
+        self._spec.set_keep_source_images(val)
 
     def _set_front_video_path_noop(self, val):
-        # Path is set by _on_select_front_video, not by user typing.
-        # This setter exists so model.bind() has a setter callback.
         del val
 
     def _set_back_video_path_noop(self, val):
@@ -2952,24 +2021,24 @@ class Plugin360Panel(lf.ui.Panel):
 
     def _get_scrub_value(self, prop: str) -> float:
         if prop == "extract_fps_str":
-            return float(self._extract_fps)
+            return float(self._spec.extract_fps)
         if prop == "jpeg_quality_str":
-            return float(self._jpeg_quality)
+            return float(self._spec.jpeg_quality)
         if prop == "colmap_max_matches_str":
-            return float(self._colmap_max_num_matches)
+            return float(self._spec.colmap_max_num_matches)
         if prop == "sift_max_features_str":
-            return float(self._sift_max_features)
+            return float(self._spec.sift_max_features)
         if prop == "sift_max_image_size_str":
-            return float(self._sift_max_image_size)
+            return float(self._spec.sift_max_image_size)
         if prop == "sequential_overlap_str":
-            return float(self._sequential_overlap)
+            return float(self._spec.sequential_overlap)
         raise KeyError(prop)
 
     def _set_scrub_value(self, prop: str, value: float) -> None:
         if prop == "extract_fps_str":
-            self._extract_fps = max(0.1, min(5.0, float(value)))
+            self._spec.clamp_extract_fps(value)
         elif prop == "jpeg_quality_str":
-            self._jpeg_quality = max(50, min(100, int(value)))
+            self._spec.clamp_jpeg_quality(value)
         elif prop == "colmap_max_matches_str":
             self._set_colmap_max_matches(value)
         elif prop == "sift_max_features_str":
@@ -2977,7 +2046,7 @@ class Plugin360Panel(lf.ui.Panel):
         elif prop == "sift_max_image_size_str":
             self._set_sift_max_image_size(value)
         elif prop == "sequential_overlap_str":
-            self._sequential_overlap = max(2, min(20, int(value)))
+            self._spec.set_sequential_overlap(value)
         else:
             raise KeyError(prop)
 
@@ -3024,7 +2093,7 @@ class Plugin360Panel(lf.ui.Panel):
             return
         self._load_video(path)
 
-    # ── Projection-first input menu (Plan 03 / Option B) ──────────
+    # ── Projection-first input menu ───────────────────────────
 
     def _on_select_projection_erp(self, handle, event, args):
         del handle, event, args
@@ -3035,401 +2104,187 @@ class Plugin360Panel(lf.ui.Panel):
         self._select_projection("fisheye")
 
     def _select_projection(self, projection: str):
-        """Explicit projection choice — the first step of the input menu.
-
-        Replaces the old auto-detect (extension / 2:1 aspect guess) as the
-        thing that decides ERP vs fisheye. _projection stays the canonical
-        field the rest of the panel reads (plan D1).
-        """
-        self._projection = projection
-        self._projection_chosen = True
-        if projection == "fisheye":
-            # Processing is moot for fisheye (output is chosen by Training
-            # output); mirror the old fisheye transitions.
-            self._processing_idx = PINHOLE_PROCESSING_IDX
-        # Both projections accept pre-existing masks, but the folder layout they
-        # expect differs, so a folder picked for the old projection is unlikely
-        # to match. Drop it and keep the mask source; the run is gated on a
-        # folder being selected anyway.
-        if self._mask_source == "preexisting":
-            self._preexisting_mask_dir = ""
+        self._spec.select_projection(projection)
         self._error_message = ""
-        self._apply_mode_side_effects(force_sift=True)
+        self._dirty()
 
     def _on_back_to_projection(self, handle, event, args):
-        """The single reset affordance (plan D3a): clear ALL source state and
-        return to the Initial [Equirectangular]/[Fisheye] step."""
         del handle, event, args
-        self._projection_chosen = False
-        # Deterministic Initial state (matches the on-load mockup):
-        # provisional ERP + Pinhole processing until the next explicit choice.
-        self._projection = "erp"
-        self._processing_idx = PINHOLE_PROCESSING_IDX
-        self._source_mode_idx = 0  # "container"
-        # Single-file state
-        self._video_loaded = False
-        self._video_path = ""
-        self._video_info = None
-        self._video_info_text = ""
-        self._camera_family_detected = None
-        self._fisheye_single_lens = False
-        # Split state
-        self._front_video_path = ""
-        self._back_video_path = ""
-        # Image-folder state
-        self._image_dir = ""
-        self._fisheye_dir = ""
-        self._front_dir = ""
-        self._back_dir = ""
-        self._preexisting_mask_dir = ""
-        # Back to the on-load state: Single lens, structure choice reset too.
-        self._fisheye_lenses = "single"
-        self._fisheye_folder_mode = "one"
+        self._spec.reset_to_projection()
         self._error_message = ""
-        self._apply_mode_side_effects(force_sift=True)
+        self._dirty()
 
     def _on_enter_split_mode(self, handle, event, args):
-        """Switch to fisheye + split-files input mode without opening any
-        dialog. The user clicks Choose on each picker separately afterward.
-        """
         del handle, event, args
-        # Auto-detect transition → fisheye projection, Pinhole processing
-        # (processing is moot for fisheye; output is chosen by Training output).
-        self._projection = "fisheye"
-        self._processing_idx = PINHOLE_PROCESSING_IDX
-        self._source_mode_idx = 1  # "split"
-        # Reset any prior single-file state so the UI doesn't show stale info.
-        self._video_loaded = False
-        self._video_path = ""
-        self._video_info = None
-        self._video_info_text = ""
-        self._camera_family_detected = None
-        self._fisheye_single_lens = False
+        self._spec.enter_split_mode()
         self._error_message = ""
-        # Forced SIFT resnap + sequential matcher + incremental mapper + dirty
-        # bindings, all via the shared helper (called last so dirty_all sees
-        # the final state).
-        self._apply_mode_side_effects(force_sift=True)
+        self._dirty()
 
-    # ── Image-folder input mode (source_mode_idx == 2) ──────────
+    # ── Image-folder input mode ───────────────────────────────
 
     def _on_enter_image_folder_mode(self, handle, event, args):
-        """Switch to image-folder input: the user supplies a folder of
-        already-extracted frames instead of a video (AR-N1)."""
         del handle, event, args
-        self._source_mode_idx = 2  # "image_folder"
-        # Clear stale single-file / split state.
-        self._video_loaded = False
-        self._video_path = ""
-        self._video_info = None
-        self._video_info_text = ""
-        self._front_video_path = ""
-        self._back_video_path = ""
-        self._camera_family_detected = None
-        self._fisheye_single_lens = False
+        self._spec.enter_image_folder_mode()
         self._error_message = ""
-        # Projection was chosen upstream in the input menu (plan D6) — do NOT
-        # reset it here.
-        self._apply_mode_side_effects(force_sift=True)
+        self._dirty()
 
     def _on_set_folder_mode_one(self, handle, event, args):
-        """Folders toggle: one shared folder of front_/back_ files."""
-        self._set_fisheye_folder_mode("0")
+        del handle, event, args
+        self._spec.set_fisheye_folder_mode("one")
+        self._dirty()
 
     def _on_set_folder_mode_two(self, handle, event, args):
-        """Folders toggle: separate front + back folders."""
-        self._set_fisheye_folder_mode("1")
+        del handle, event, args
+        self._spec.set_fisheye_folder_mode("two")
+        self._dirty()
 
     def _on_set_lenses_dual(self, handle, event, args):
-        """Lenses toggle: a dual-fisheye pair."""
         del handle, event, args
-        self._set_fisheye_lenses("dual")
+        self._spec.set_fisheye_lenses("dual")
+        self._dirty()
 
     def _on_set_lenses_single(self, handle, event, args):
-        """Lenses toggle: one lens only (no pairing, no rig)."""
         del handle, event, args
-        self._set_fisheye_lenses("single")
-
-    def _set_fisheye_lenses(self, value: str):
-        if value not in ("dual", "single"):
-            return
-        self._fisheye_lenses = value
-        # Dual and single expect different mask-folder layouts, so a folder
-        # picked for the other one would not match.
-        self._preexisting_mask_dir = ""
-        if self._handle:
-            self._handle.dirty_all()
-
-    def _set_fisheye_folder_mode(self, val):
-        """One (shared folder of front_/back_ files) vs Two (front + back)."""
-        try:
-            idx = int(val)
-        except (TypeError, ValueError):
-            return
-        self._fisheye_folder_mode = "one" if idx == 0 else "two"
-        # Structure decides which pipeline runs, so a mask folder picked for the
-        # previous structure would point at the wrong layout.
-        self._preexisting_mask_dir = ""
-        if self._handle:
-            self._handle.dirty_all()
+        self._spec.set_fisheye_lenses("single")
+        self._dirty()
 
     def _set_mask_source(self, val):
-        try:
-            idx = int(val)
-        except (TypeError, ValueError):
-            return
-        self._mask_source = (
-            ("generate", "preexisting", "none")[idx] if 0 <= idx < 3 else "generate"
-        )
-        if self._handle:
-            self._handle.dirty_all()
+        self._spec.set_mask_source(val)
+        self._dirty()
 
-    def _pick_folder_into(self, attr: str, title: str, set_output: bool):
-        """Open a folder dialog and store the result in self.<attr>."""
-        path = lf.ui.open_folder_dialog(title=title, start_dir=getattr(self, attr) or "")
+    def _pick_folder_into(self, kind: str, title: str, set_output: bool):
+        path = lf.ui.open_folder_dialog(
+            title=title, start_dir=getattr(self._spec, kind) or ""
+        )
         if not path:
             return
-        setattr(self, attr, path)
-        if set_output and not self._output_path:
-            # Default Output Path to the PARENT of the chosen frames folder:
-            # picking Folder/Images yields Folder/ -- the supported
-            # source-in-a-subfolder layout (the run writes Folder/colmap/,
-            # Folder/masks/, Folder/metadata/ beside the source). Never
-            # overwrites an Output Path the user already set.
-            self._output_path = str(Path(path).parent)
-        if self._handle:
-            self._handle.dirty_all()
+        self._spec.set_folder(kind, path, default_output_to_parent=set_output)
+        self._dirty()
 
-    def _clear_attr(self, attr: str):
-        setattr(self, attr, "")
-        if self._handle:
-            self._handle.dirty_all()
+    def _clear_folder(self, kind: str):
+        self._spec.set_folder(kind, "")
+        self._dirty()
 
     def _on_select_image_dir(self, handle, event, args):
         del handle, event, args
-        self._pick_folder_into("_image_dir", "Select Image Folder", set_output=True)
+        self._pick_folder_into("image_dir", "Select Image Folder", set_output=True)
 
     def _on_clear_image_dir(self, handle, event, args):
         del handle, event, args
-        self._clear_attr("_image_dir")
+        self._clear_folder("image_dir")
 
     def _on_select_fisheye_dir(self, handle, event, args):
         del handle, event, args
-        self._pick_folder_into("_fisheye_dir", "Select Fisheye Frames Folder", set_output=True)
+        self._pick_folder_into("fisheye_dir", "Select Fisheye Frames Folder", set_output=True)
 
     def _on_clear_fisheye_dir(self, handle, event, args):
         del handle, event, args
-        self._clear_attr("_fisheye_dir")
+        self._clear_folder("fisheye_dir")
 
     def _on_select_front_dir(self, handle, event, args):
         del handle, event, args
-        self._pick_folder_into("_front_dir", "Select Front Lens Frames Folder", set_output=True)
+        self._pick_folder_into("front_dir", "Select Front Lens Frames Folder", set_output=True)
 
     def _on_clear_front_dir(self, handle, event, args):
         del handle, event, args
-        self._clear_attr("_front_dir")
+        self._clear_folder("front_dir")
 
     def _on_select_back_dir(self, handle, event, args):
         del handle, event, args
-        self._pick_folder_into("_back_dir", "Select Back Lens Frames Folder", set_output=False)
+        self._pick_folder_into("back_dir", "Select Back Lens Frames Folder", set_output=False)
 
     def _on_clear_back_dir(self, handle, event, args):
         del handle, event, args
-        self._clear_attr("_back_dir")
+        self._clear_folder("back_dir")
 
     def _on_select_preexisting_mask_dir(self, handle, event, args):
         del handle, event, args
-        self._pick_folder_into("_preexisting_mask_dir", "Select Pre-existing Masks Folder", set_output=False)
+        self._pick_folder_into("preexisting_mask_dir", "Select Pre-existing Masks Folder", set_output=False)
 
     def _on_clear_preexisting_mask_dir(self, handle, event, args):
         del handle, event, args
-        self._clear_attr("_preexisting_mask_dir")
+        self._clear_folder("preexisting_mask_dir")
 
     def _load_video(self, path: str):
         self._error_message = ""
-        # Import from the stdlib-only module — never from core.pipeline,
-        # which pulls the full cv2/torch/pycolmap stack. A broken heavy
-        # dependency must not be able to break video selection (#6/#8).
-        from ..core.input_detect import detect_input_type
-
-        input_type, family = detect_input_type(path)
-        info = None
-        if self._projection == "fisheye" and input_type == "dual_fisheye":
-            self._fisheye_single_lens = False
-            self._processing_idx = PINHOLE_PROCESSING_IDX
-            self._source_mode_idx = 0  # container mode by default
-            self._camera_family_detected = family
-            if family in CAMERA_FAMILIES:
-                self._camera_family_idx = CAMERA_FAMILIES.index(family)
-            self._apply_mode_side_effects(force_sift=True)
-        elif (
-            self._projection == "fisheye"
-            and (input_type, family) == ("erp", None)
-        ):
-            try:
-                info = VideoAnalyzer().analyze(path)
-            except Exception as exc:
-                logger.error("Failed to analyze video: %s", exc)
-                self._error_message = f"Video analysis failed: {exc}"
-                if self._handle:
-                    self._handle.dirty_all()
-                return
-            if info.is_erp:
-                self._error_message = (
-                    "This looks like a 2:1 equirectangular video — go ‹ Back "
-                    "and choose Equirectangular."
-                )
-                if self._handle:
-                    self._handle.dirty_all()
-                return
-            # 1:1 gate: the circle mask assumes a centered, frame-inscribed
-            # image circle, which only holds for square sensors (Osmo /
-            # Insta360). Non-square fisheye needs circle auto-fit + preview
-            # (follow-up plan item) before it can mask correctly.
-            if abs(info.width / max(info.height, 1) - 1.0) > 0.02:
-                self._error_message = (
-                    "Single-lens fisheye currently requires 1:1 video "
-                    "(e.g. 3840×3840) — non-square fisheye is planned."
-                )
-                if self._handle:
-                    self._handle.dirty_all()
-                return
-            self._fisheye_single_lens = True
-            self._source_mode_idx = 0
-            self._camera_family_detected = None
-            self._processing_idx = PINHOLE_PROCESSING_IDX
-            self._apply_mode_side_effects(force_sift=True)
-        elif input_type == "dual_fisheye":
-            self._error_message = (
-                "This is a dual-fisheye container — go ‹ Back and choose "
-                "Fisheye → Video."
-            )
-            if self._handle:
-                self._handle.dirty_all()
+        pre_err = self._spec.check_video_path_before_probe(path)
+        if pre_err is not None:
+            self._error_message = pre_err
+            self._dirty()
             return
-        else:
-            self._camera_family_detected = None
 
         try:
-            if info is None:
-                analyzer = VideoAnalyzer()
-                info = analyzer.analyze(path)
-            # ERP content gate (plan D5b): the user chose Equirectangular, so
-            # a non-2:1 video (e.g. a 1:1 single-lens fisheye .mp4) would
-            # silently produce a wrong EQUIRECTANGULAR solve. Refuse
-            # atomically BEFORE any loaded state is set.
-            if self._projection == "erp" and not info.is_erp:
-                self._error_message = (
-                    "This video isn't 2:1 equirectangular — if it's a "
-                    "fisheye capture, go ‹ Back and choose Fisheye."
-                )
-                if self._handle:
-                    self._handle.dirty_all()
-                return
-            self._video_info = info
-            self._video_path = path
-            self._video_loaded = True
-
-            # Build info text
-            duration_str = VideoAnalyzer.get_duration_formatted(info)
-            erp_tag = " (ERP)" if info.is_erp else ""
-            self._video_info_text = (
-                f"{info.width}\u00d7{info.height}{erp_tag} | "
-                f"{info.fps:.1f} fps | {duration_str}"
-            )
-
-            # Apply recommended extract rate (convert interval → FPS)
-            self._extract_fps = round(1.0 / max(0.1, info.recommended_interval), 1)
-
+            info = VideoAnalyzer().analyze(path)
         except Exception as exc:
             logger.error("Failed to analyze video: %s", exc)
             self._error_message = f"Video analysis failed: {exc}"
+            self._dirty()
+            return
 
-        if self._handle:
-            self._handle.dirty_all()
+        err = self._spec.accept_video(path, info)
+        if err is not None:
+            self._error_message = err
+        self._dirty()
 
     def _on_clear_completion_report(self, handle, event, args):
         del handle, event, args
         self._completion_summary = ""
         self._completion_report = ""
-        if self._handle:
-            self._handle.dirty_all()
+        self._dirty()
 
-    # ── Split-mode video selection (fisheye + source_mode=split) ──
+    # ── Split-mode video selection ────────────────────────────
 
-    def _probe_split_lens_info(self) -> None:
-        """Populate ``_video_info`` from a fisheye split-video lens so the Frame
-        Extraction estimate works in two-file mode. Front and back lenses are
-        synchronized, so the front lens (or back, if only it is set) is
-        representative. Clears when neither lens is set. Leaves the FPS the user
-        may have set untouched.
-        """
-        lens = self._front_video_path or self._back_video_path
-        if not lens:
-            self._video_info = None
-            return
+    def _probe_video_info(self, path: str):
+        if not path:
+            return None
         try:
-            self._video_info = VideoAnalyzer().analyze(lens)
+            return VideoAnalyzer().analyze(path)
         except Exception as exc:
             logger.error("Failed to analyze split lens video: %s", exc)
-            self._video_info = None
-
-    def _reject_container_in_lens_picker(self, path: str) -> bool:
-        """Refuse a dual-fisheye container in the per-lens pickers (plan
-        D5c): Dual Lens Video takes pre-split front/back files; containers
-        belong to Fisheye → Video. Returns True when refused."""
-        from ..core.input_detect import detect_input_type
-
-        if detect_input_type(path)[0] != "dual_fisheye":
-            return False
-        self._error_message = (
-            "This is a dual-fisheye container — use Video (not Dual Lens "
-            "Video) for .osv/.insv files. Dual Lens Video takes pre-split "
-            "front and back .mp4s."
-        )
-        if self._handle:
-            self._handle.dirty_all()
-        return True
+            return None
 
     def _on_select_front_video(self, handle, event, args):
         del handle, event, args
         path = self._open_video_file_dialog_ext("Select Front Lens Video")
         if not path:
             return
-        if self._reject_container_in_lens_picker(path):
+        err = self._spec.check_split_lens_path(path)
+        if err is not None:
+            self._error_message = err
+            self._dirty()
             return
         self._error_message = ""
-        self._front_video_path = path
-        self._probe_split_lens_info()
-        if self._handle:
-            self._handle.dirty_all()
+        self._spec.set_split_lens_video("front", path, self._probe_video_info(path))
+        self._dirty()
 
     def _on_select_back_video(self, handle, event, args):
         del handle, event, args
         path = self._open_video_file_dialog_ext("Select Back Lens Video")
         if not path:
             return
-        if self._reject_container_in_lens_picker(path):
+        err = self._spec.check_split_lens_path(path)
+        if err is not None:
+            self._error_message = err
+            self._dirty()
             return
         self._error_message = ""
-        self._back_video_path = path
-        self._probe_split_lens_info()
-        if self._handle:
-            self._handle.dirty_all()
+        probe_path = self._spec.front_video_path or path
+        self._spec.set_split_lens_video("back", path, self._probe_video_info(probe_path))
+        self._dirty()
 
     def _on_clear_front_video(self, handle, event, args):
         del handle, event, args
-        self._front_video_path = ""
-        self._probe_split_lens_info()
-        if self._handle:
-            self._handle.dirty_all()
+        self._spec.clear_split_lens_video(
+            "front", self._probe_video_info(self._spec.back_video_path)
+        )
+        self._dirty()
 
     def _on_clear_back_video(self, handle, event, args):
         del handle, event, args
-        self._back_video_path = ""
-        self._probe_split_lens_info()
-        if self._handle:
-            self._handle.dirty_all()
+        self._spec.clear_split_lens_video(
+            "back", self._probe_video_info(self._spec.front_video_path)
+        )
+        self._dirty()
 
     # ── Output path browsing ──────────────────────────────────
 
@@ -3437,12 +2292,11 @@ class Plugin360Panel(lf.ui.Panel):
         del handle, event, args
         path = lf.ui.open_folder_dialog(
             title="Select Output Folder",
-            start_dir=self._output_path or "",
+            start_dir=self._spec.output_path or "",
         )
         if path:
-            self._output_path = path
-            if self._handle:
-                self._handle.dirty_all()
+            self._spec.set_output_path(path)
+            self._dirty()
 
     # ── Pipeline execution ────────────────────────────────────
 
@@ -3456,252 +2310,31 @@ class Plugin360Panel(lf.ui.Panel):
         self._import_after = False
         self._start_pipeline()
 
-    def _validate_image_folder_selection(self):
-        """Return an error string if the image-folder selection is incomplete
-        or a source overlaps the output dir (B6); else None."""
-        from ..core.frame_source import assert_source_reads_safe
-        if self._projection == "erp":
-            dirs = {"Image folder": self._image_dir}
-        elif self._fisheye_lenses == "single" or self._fisheye_folder_mode == "one":
-            # Both use the single "Fisheye frames" picker; lenses is checked
-            # first because the structure choice is retained (but inert) while
-            # Single lens is selected.
-            dirs = {"Fisheye frames folder": self._fisheye_dir}
-        else:
-            dirs = {
-                "Front lens folder": self._front_dir,
-                "Back lens folder": self._back_dir,
-            }
-        for label, d in dirs.items():
-            if not d:
-                return f"{label} is not selected"
-        if self._mask_source == "preexisting":
-            if not self._preexisting_mask_dir:
-                return "Pre-existing masks folder is not selected"
-        # Pre-run guard: frames are read in place, so reject only a source that
-        # overlaps a folder the run writes to (colmap/, masks/, metadata/).
-        if self._output_path:
-            checks = list(dirs.values())
-            if self._mask_source == "preexisting":
-                checks.append(self._preexisting_mask_dir)
-            for d in checks:
-                try:
-                    assert_source_reads_safe(d, self._output_path)
-                except ValueError as exc:
-                    return str(exc)
-        return None
-
     def _start_pipeline(self):
         if self._is_processing:
             return
-        # In Fisheye + split mode the user provides front + back files instead of
-        # one container; the standard "video loaded" check doesn't apply.
-        # In image-folder mode, no video is needed; only the output directory.
-        is_fisheye_split = (
-            self._output_mode_idx in _FISHEYE_MODES
-            and self._source_mode_idx == 1
-        )
-        is_image_folder = self._source_mode_idx == 2
-        if is_image_folder:
-            # Image-folder mode (AR-5): validate the required folder(s) for the
-            # current projection / folder-mode + B6 path-safety; no video needed.
-            _img_err = self._validate_image_folder_selection()
-            if _img_err:
-                self._error_message = _img_err
-                if self._handle:
-                    self._handle.dirty_all()
-                return
-        elif is_fisheye_split:
-            if not self._front_video_path or not self._back_video_path:
-                self._error_message = (
-                    "Split mode requires both front and back video files"
-                )
-                if self._handle:
-                    self._handle.dirty_all()
-                return
-        elif not self._video_loaded or not self._video_path:
-            self._error_message = "No video loaded"
-            if self._handle:
-                self._handle.dirty_all()
-            return
-        if not self._output_path:
-            self._error_message = "No output path set"
-            if self._handle:
-                self._handle.dirty_all()
+
+        config, err = self._spec.build_pipeline_config()
+        if err is not None or config is None:
+            self._error_message = err or "Invalid run configuration"
+            self._dirty()
             return
 
         self._error_message = ""
-        preset_name = self._get_selected_preset_name()
-        output_mode = self._get_output_mode()
-        if (
-            output_mode == "fisheye"
-            and self._source_mode_idx == 0
-            and self._video_path
-        ):
-            from ..core.input_detect import detect_input_type
-
-            if (
-                not self._fisheye_single_lens
-                and detect_input_type(self._video_path)[0] != "dual_fisheye"
-            ):
-                self._error_message = (
-                    "This isn't a recognized dual-fisheye container — choose the "
-                    "fisheye video again."
-                )
-                if self._handle:
-                    self._handle.dirty_all()
-                return
-        colmap_matcher = COLMAP_MATCHERS[self._colmap_matcher_idx] if 0 <= self._colmap_matcher_idx < len(COLMAP_MATCHERS) else "sequential"
-        match_budget_tier = MATCH_BUDGET_TIERS[self._match_budget_idx] if 0 <= self._match_budget_idx < len(MATCH_BUDGET_TIERS) else "custom"
-
-        prompts = [p.strip() for p in self._mask_prompts_str.split(",") if p.strip()]
-        sharpness_preset = EXTRACT_SHARPNESS_PRESETS[self._extract_sharpness_idx]
-        sharpness_modes = ["none", "basic", "better", "best"]
-        blur_metric = BLUR_METRICS[self._blur_metric_idx]["value"]
-
-        # The UI now exposes only the SAM 3 masking path.
-        masking_method = "sam3_cubemap"
-        mask_backend = "sam3"
-
-        # Image-folder mask source is authoritative (M1/M2): only "generate"
-        # runs SAM 3; "preexisting"/"none" skip generation.
-        if is_image_folder:
-            enable_masking = (self._mask_source == "generate") and self._masking_available
-        else:
-            enable_masking = self._enable_masking and self._masking_available
 
         # Heavy import (cv2 / torch / pycolmap load here). Guarded so a
         # broken dependency surfaces its real error in the panel instead
         # of dying silently in the data-model event handler (#6/#8).
         try:
-            from ..core.pipeline import PipelineConfig, PipelineJob
+            from ..core.pipeline import PipelineJob
         except ImportError as exc:
             self._error_message = (
                 f"A required dependency failed to load: {exc} — "
                 "try reinstalling the plugin, or report this message on GitHub."
             )
             logger.error("Pipeline import failed: %s", exc, exc_info=True)
-            if self._handle:
-                self._handle.dirty_all()
+            self._dirty()
             return
-
-        config = PipelineConfig(
-            video_path=self._video_path,
-            output_dir=self._output_path,
-            interval=1.0 / max(0.1, self._extract_fps),
-            extraction_sharpness=sharpness_modes[self._extract_sharpness_idx],
-            blur_metric=blur_metric,
-            scene_threshold=sharpness_preset["scene_threshold"],
-            blur_scale_width=sharpness_preset["scale_width"],
-            all_frames=self._extract_all_frames,
-            expected_frame_count=(
-                self._video_info.frame_count if self._video_info else 0
-            ),
-            quality=self._jpeg_quality,
-            enable_masking=enable_masking,
-            masking_method=masking_method,
-            enable_diagnostics=self._enable_diagnostics,
-            mask_prompts=prompts if prompts else ["person"],
-            mask_backend=mask_backend,
-            preset_name=preset_name,
-            output_size=self._output_size,
-            jpeg_quality=self._jpeg_quality,
-            colmap_matcher=colmap_matcher,
-            colmap_match_budget_tier=match_budget_tier,
-            colmap_max_num_matches=self._colmap_max_num_matches,
-            sift_preset=SIFT_PRESETS[self._sift_preset_idx],
-            sift_max_features=self._sift_max_features,
-            sift_max_image_size=self._sift_max_image_size,
-            # COLMAP 4.1 features
-            colmap_feature_type=FEATURE_TYPES[self._feature_type_idx],
-            colmap_matcher_type=MATCHER_TYPES[self._matcher_type_idx],
-            colmap_mapper=MAPPERS[self._mapper_idx],
-            colmap_ba_solver=BA_SOLVERS[self._ba_solver_idx],
-            fisheye_circle_margin=self._fisheye_circle_margin,
-            vocab_tree_path="",  # auto-resolved from feature type by ColmapRunner
-            loop_detection=self._loop_closure_enabled,
-            colmap_sequential_overlap=self._sequential_overlap,
-            colmap_guided_matching=self._guided_matching_enabled,
-            colmap_sift_affine_dsp=self._sift_affine_dsp_enabled,
-            output_mode=output_mode,
-            fisheye_training_output=(
-                self._get_fisheye_training_output()
-                if output_mode == "fisheye"
-                else "native"
-            ),
-            # training_output applies to image-folder Native (both projections)
-            # and to video ERP Native; Pinhole output is a single dataset.
-            training_output=(
-                self._get_training_output()
-                if (output_mode == "erp_native"
-                    or (self._source_mode_idx == 2
-                        and self._processing_idx == NATIVE_PROCESSING_IDX))
-                else "native"
-            ),
-            # Dual fisheye fields
-            input_type=(
-                "single_fisheye"
-                if (output_mode == "fisheye"
-                    and (self._fisheye_single_lens
-                         or (is_image_folder
-                             and self._fisheye_lenses == "single")))
-                else "dual_fisheye" if output_mode == "fisheye" else "erp"
-            ),
-            camera_family=(
-                None
-                if (output_mode == "fisheye" and self._fisheye_single_lens)
-                else self._camera_family_detected
-                if (output_mode == "fisheye" and self._source_mode_idx == 0)
-                else (
-                    CAMERA_FAMILIES[self._camera_family_idx]
-                    if (output_mode == "fisheye"
-                        and 0 <= self._camera_family_idx < len(CAMERA_FAMILIES))
-                    else None
-                )
-            ),
-            source_mode=(
-                "container"
-                if (output_mode == "fisheye" and self._fisheye_single_lens)
-                else SOURCE_MODES[self._source_mode_idx]
-                if (output_mode == "fisheye"
-                    and 0 <= self._source_mode_idx < len(SOURCE_MODES))
-                else "container"
-            ),
-            # Image-folder source (AR-C0-1): the pipeline gates on these dirs
-            # being set, uniformly across projections — not on source_mode.
-            image_source_dir=(
-                self._image_dir
-                if (is_image_folder and self._projection == "erp")
-                else self._fisheye_dir
-                if (is_image_folder and self._projection == "fisheye"
-                    and (self._fisheye_lenses == "single"
-                         or self._fisheye_folder_mode == "one"))
-                else ""
-            ),
-            image_front_dir=(
-                self._front_dir
-                if (is_image_folder and self._projection == "fisheye"
-                    and self._fisheye_lenses == "dual"
-                    and self._fisheye_folder_mode == "two")
-                else ""
-            ),
-            image_back_dir=(
-                self._back_dir
-                if (is_image_folder and self._projection == "fisheye"
-                    and self._fisheye_lenses == "dual"
-                    and self._fisheye_folder_mode == "two")
-                else ""
-            ),
-            mask_source=self._mask_source if is_image_folder else "generate",
-            preexisting_mask_dir=(
-                self._preexisting_mask_dir if is_image_folder else ""
-            ),
-            front_video_path=self._front_video_path,
-            back_video_path=self._back_video_path,
-            keep_streams=self._keep_streams,
-            keep_extracted_data=self._keep_extracted_data,
-            keep_source_images=self._keep_source_images,
-        )
 
         self._is_processing = True
         self._processing_stage = "Starting..."
@@ -3710,37 +2343,8 @@ class Plugin360Panel(lf.ui.Panel):
         self._processing_log_lines = []
         self._completion_summary = ""
         self._completion_report = ""
-        if output_mode == "erp_native":
-            self._append_processing_log("Preset: native EQUIRECTANGULAR (no reframe)")
-        elif output_mode == "fisheye":
-            family = (
-                self._camera_family_detected
-                or (CAMERA_FAMILIES[self._camera_family_idx]
-                    if 0 <= self._camera_family_idx < len(CAMERA_FAMILIES)
-                    else "unknown")
-            )
-            family_label = (
-                CAMERA_FAMILY_LABELS[CAMERA_FAMILIES.index(family)]
-                if family in CAMERA_FAMILIES else family
-            )
-            self._append_processing_log(
-                "Preset: OPENCV_FISHEYE x PER_FOLDER (no rig)"
-            )
-            self._append_processing_log(
-                f"Training output: {self._get_fisheye_training_output_label()}"
-            )
-            self._append_processing_log(f"Camera family: {family_label}")
-            if self._source_mode_idx == 1:
-                self._append_processing_log(
-                    f"Source: split files (front + back)"
-                )
-        else:
-            self._append_processing_log(f"Preset: {PRESET_LABELS[self._preset_idx]}")
-        self._append_processing_log(
-            f"Output mode: {OUTPUT_MODE_LABELS[self._output_mode_idx]}"
-        )
-        self._append_processing_log(f"Output: {self._output_path}")
-        self._append_processing_log("Pipeline queued.")
+        for line in self._spec.start_log_lines():
+            self._append_processing_log(line)
 
         self._job = PipelineJob(
             config,
@@ -3748,9 +2352,7 @@ class Plugin360Panel(lf.ui.Panel):
             on_complete=self._on_pipeline_complete,
         )
         self._job.start()
-
-        if self._handle:
-            self._handle.dirty_all()
+        self._dirty()
 
     def _on_cancel(self, handle, event, args):
         del handle, event, args
@@ -3790,9 +2392,9 @@ class Plugin360Panel(lf.ui.Panel):
     }
 
     # Item count patterns for throughput tracking
-    _RE_REFRAME = re.compile(r"Reframing (\d+)/(\d+)")
-    _RE_EXTRACT = re.compile(r"Extracting (\d+)/(\d+)")
-    _RE_SCORING = re.compile(r"Scoring (\d+)/(\d+)")
+    _RE_REFRAME = re.compile(r"Reframing (\d+)/(\d+)", re.IGNORECASE)
+    _RE_EXTRACT = re.compile(r"Extracting (\d+)/(\d+)", re.IGNORECASE)
+    _RE_SCORING = re.compile(r"Scoring (\d+)/(\d+)", re.IGNORECASE)
 
     # COLMAP substage detection
     _COLMAP_SUBSTAGES = {
@@ -3803,6 +2405,42 @@ class Plugin360Panel(lf.ui.Panel):
         "incremental": "mapping",
     }
 
+    def _request_ui_update(self) -> None:
+        """Request a panel repaint from a worker thread (coalesced).
+
+        Marshals ``handle.request_update()`` onto LichtFeld's UI thread via
+        ``lf.ui.schedule_on_ui_thread`` so ``prepareForRender -> on_update``
+        runs even while the panel is otherwise static (issues #14, #20).
+        """
+        with self._pending_lock:
+            if self._ui_update_scheduled:
+                return
+            self._ui_update_scheduled = True
+
+        def _dispatch():
+            with self._pending_lock:
+                self._ui_update_scheduled = False
+            handle = self._handle
+            if not handle:
+                return
+            if hasattr(handle, "request_update"):
+                handle.request_update()
+            else:
+                handle.dirty_all()
+
+        scheduler = getattr(lf.ui, "schedule_on_ui_thread", None)
+        if not callable(scheduler):
+            with self._pending_lock:
+                self._ui_update_scheduled = False
+            return
+
+        try:
+            scheduler(_dispatch)
+        except Exception:
+            with self._pending_lock:
+                self._ui_update_scheduled = False
+            logger.exception("Failed to schedule pipeline UI update")
+
     def _on_pipeline_progress(self, stage: str, percent: float, message: str):
         now = time.time()
 
@@ -3810,7 +2448,7 @@ class Plugin360Panel(lf.ui.Panel):
             prev_stage = self._timing_current_stage
             _labels = (
                 self._IMAGE_FOLDER_STAGE_LABELS
-                if self._source_mode_idx == 2 else self._STAGE_LABELS
+                if self._spec.is_image_folder else self._STAGE_LABELS
             )
             self._processing_stage = _labels.get(stage, stage)
             # Overall pipeline progress must never regress within a run; raw sources
@@ -3874,6 +2512,7 @@ class Plugin360Panel(lf.ui.Panel):
                             self._timing_colmap_substage = substage_name
                             self._timing_colmap_substage_t0 = now
                         break
+        self._request_ui_update()
 
     def _on_pipeline_complete(self, result: PipelineResult):
         with self._pending_lock:
@@ -3887,6 +2526,7 @@ class Plugin360Panel(lf.ui.Panel):
                     s["substeps"][self._timing_colmap_substage] = now - self._timing_colmap_substage_t0
 
             self._pending_result = result
+        self._request_ui_update()
 
     # ── Main-thread result consumption ────────────────────────
 
@@ -3981,7 +2621,7 @@ class Plugin360Panel(lf.ui.Panel):
 
             # Write timing.json into metadata/
             try:
-                metadata_dir = Path(self._output_path) / "metadata"
+                metadata_dir = Path(self._spec.output_path) / "metadata"
                 metadata_dir.mkdir(exist_ok=True)
                 timing_path = metadata_dir / "timing.json"
                 mask_diagnostics_summary = self._load_mask_diagnostics_summary(
@@ -3997,7 +2637,7 @@ class Plugin360Panel(lf.ui.Panel):
                         "aligned_cameras": result.num_aligned_cameras,
                         "matcher": matcher,
                         "match_budget_tier": tier,
-                        "max_num_matches": self._colmap_max_num_matches,
+                        "max_num_matches": self._spec.colmap_max_num_matches,
                         "preset_geometry": result.preset_signature,
                         "views_per_frame": result.views_per_frame,
                         "registered_frames": result.num_registered_frames,
